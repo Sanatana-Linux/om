@@ -242,21 +242,7 @@ pub fn run(
             // "ripgrep" must not trigger install). Only non-text keys act: Enter
             // selects, Tab expands detail, arrows navigate, Esc cancels.
             if (n >= 3 and buf[0] == 0x1b and buf[1] == '[') {
-                switch (buf[2]) {
-                    'A' => if (selection > 0) { selection -= 1; }, // up
-                    'B' => if (selection + 1 < resultCount(packages, opts, mode)) { selection += 1; }, // down
-                    // Page Up/Down arrive as ESC [ 5 ~ / ESC [ 6 ~ — jump a full
-                    // page (RESULT_ROWS) so long result sets are quick to scan.
-                    '5', '6' => if (n >= 4 and buf[3] == '~') {
-                        const count = resultCount(packages, opts, mode);
-                        if (buf[2] == '5') {
-                            selection -|= RESULT_ROWS;
-                        } else if (count > 0) {
-                            selection = @min(selection + RESULT_ROWS, count - 1);
-                        }
-                    },
-                    else => {},
-                }
+                selection = applyCsiNav(buf[2], if (n >= 4) buf[3] else 0, selection, resultCount(packages, opts, mode));
             } else switch (buf[0]) {
                 0x1b => break :loop, // Esc: cancel (chosen stays null)
                 '\t' => expanded = !expanded, // Tab: toggle package detail
@@ -381,6 +367,63 @@ fn resultCount(packages: []types.NixPackage, opts: []api.NixOption, mode: Mode) 
         .packages => packages.len,
         .options => opts.len,
     };
+}
+
+// Apply a CSI navigation key (arrows / page up / page down) to the current
+// selection index, clamped into the result set. Pure — no I/O — so the key
+// semantics are unit-testable without a tty. `csi_final` is the byte after
+// ESC [ (the final byte for arrows, the parameter for tilde-terminated keys)
+// and `csi_tail` is the byte after that ('~' for page keys, 0 when the read
+// only delivered 3 bytes).
+fn applyCsiNav(csi_final: u8, csi_tail: u8, selection: usize, count: usize) usize {
+    switch (csi_final) {
+        'A' => return if (selection > 0) selection - 1 else selection, // up
+        'B' => return if (selection + 1 < count) selection + 1 else selection, // down
+        // Page Up/Down arrive as ESC [ 5 ~ / ESC [ 6 ~ — jump a full page
+        // (RESULT_ROWS) so long result sets are quick to scan.
+        '5', '6' => if (csi_tail == '~') {
+            if (csi_final == '5') return selection -| RESULT_ROWS;
+            if (count > 0) return @min(selection + RESULT_ROWS, count - 1);
+        },
+        else => {},
+    }
+    return selection;
+}
+
+test "applyCsiNav: up/down arrows step by one and clamp at both ends" {
+    const count: usize = 10;
+    try std.testing.expectEqual(@as(usize, 4), applyCsiNav('A', 0, 5, count)); // up
+    try std.testing.expectEqual(@as(usize, 6), applyCsiNav('B', 0, 5, count)); // down
+    try std.testing.expectEqual(@as(usize, 0), applyCsiNav('A', 0, 0, count)); // up at top stays
+    try std.testing.expectEqual(@as(usize, 9), applyCsiNav('B', 0, 9, count)); // down at bottom stays
+    try std.testing.expectEqual(@as(usize, 0), applyCsiNav('B', 0, 0, 0)); // empty result set
+}
+
+test "applyCsiNav: page up/down jump a full RESULT_ROWS page and clamp" {
+    const saved_rows = RESULT_ROWS;
+    defer RESULT_ROWS = saved_rows;
+    RESULT_ROWS = 5;
+    const count: usize = 23;
+
+    try std.testing.expectEqual(@as(usize, 7), applyCsiNav('5', '~', 12, count)); // page up
+    try std.testing.expectEqual(@as(usize, 17), applyCsiNav('6', '~', 12, count)); // page down
+    try std.testing.expectEqual(@as(usize, 0), applyCsiNav('5', '~', 3, count)); // page up clamps at top
+    try std.testing.expectEqual(@as(usize, 22), applyCsiNav('6', '~', 20, count)); // page down clamps at last row
+    try std.testing.expectEqual(@as(usize, 0), applyCsiNav('6', '~', 0, 0)); // page down on empty set
+}
+
+test "applyCsiNav: page keys require the tilde terminator" {
+    // A truncated 3-byte read (ESC [ 5 with no ~) must not move the selection —
+    // otherwise a stray escape sequence would page unexpectedly.
+    try std.testing.expectEqual(@as(usize, 7), applyCsiNav('5', 0, 7, 20));
+    try std.testing.expectEqual(@as(usize, 7), applyCsiNav('6', 0, 7, 20));
+    try std.testing.expectEqual(@as(usize, 7), applyCsiNav('5', 'x', 7, 20));
+}
+
+test "applyCsiNav: unrelated CSI keys leave the selection alone" {
+    try std.testing.expectEqual(@as(usize, 7), applyCsiNav('C', 0, 7, 20)); // right arrow
+    try std.testing.expectEqual(@as(usize, 7), applyCsiNav('D', 0, 7, 20)); // left arrow
+    try std.testing.expectEqual(@as(usize, 7), applyCsiNav('H', 0, 7, 20)); // home
 }
 
 fn stdinIsTty(io: std.Io) bool {
