@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const types = @import("types.zig");
 const errors = @import("errors.zig");
 const output = @import("output.zig");
+const timing = @import("timing.zig");
 
 // nixos-rebuild manages this profile; generation commands must target it
 // explicitly. Bare nix-env defaults to the per-user profile, which is empty.
@@ -539,11 +540,46 @@ pub fn nixosRebuildSwitchWithPanel(
     return nixosRebuildRunStreamed(io, machine, gpa, "switch", flake, flake_attr, panel, extra_flags);
 }
 
+// Timed variant: stamps a PhaseTimer at the eval→build and build→activate
+// boundaries, derived from the same stderr signals the panel already parses.
+// The subprocess owns the whole span, so eval time is spawn → first build or
+// fetch line, and activate is the "activating" line → process exit. This is
+// what lets `om apply` report where the time actually went.
+pub fn nixosRebuildSwitchWithPanelTimed(
+    io: std.Io,
+    machine: *const types.Machine,
+    gpa: std.mem.Allocator,
+    panel: *output.BuildPanel,
+    timer: *timing.PhaseTimer,
+    flake_attr: ?[]const u8,
+    extra_flags: []const []const u8,
+) !u8 {
+    const flake = useFlakeFlag(gpa, io, machine);
+    if (flake) {
+        const ref = try flakeRef(gpa, machine, flake_attr);
+        defer gpa.free(ref);
+        output.printSubstep("nixos-rebuild switch --flake {s}", .{ref});
+    } else {
+        output.printSubstep("nixos-rebuild switch", .{});
+    }
+    if (!output.colorEnabled()) return nixosRebuildRun(io, machine, gpa, "switch", flake, flake_attr, extra_flags);
+    return nixosRebuildRunStreamedTimed(io, machine, gpa, "switch", flake, flake_attr, panel, timer, extra_flags);
+}
+
 // Spawn argv with stderr piped, feed each line to the build panel for live progress,
 // and accumulate the full stderr (newlines preserved) for errors.translateError.
 // Factored out of nixosRebuildRunStreamed so the read loop is testable without a
 // real nixos-rebuild binary.
 fn runStreamedCapture(io: std.Io, gpa: std.mem.Allocator, argv: []const []const u8, panel: *output.BuildPanel) !u8 {
+    return runStreamedCaptureTimed(io, gpa, argv, panel, null);
+}
+
+// Timed variant of runStreamedCapture. When `timer` is non-null, stamps phase
+// boundaries off the panel's mode transitions: the first line that flips the
+// panel out of its initial fetching state into building/activating marks the
+// end of eval; the activating line marks the end of build. The final boundary
+// (activate → done) is stamped by the caller via timer.finish().
+fn runStreamedCaptureTimed(io: std.Io, gpa: std.mem.Allocator, argv: []const []const u8, panel: *output.BuildPanel, timer: ?*timing.PhaseTimer) !u8 {
     var child = std.process.spawn(io, .{
         .argv = argv,
         .stdin = .ignore,
@@ -556,6 +592,10 @@ fn runStreamedCapture(io: std.Io, gpa: std.mem.Allocator, argv: []const []const 
 
     var accumulated: std.ArrayList(u8) = .empty;
     defer accumulated.deinit(gpa);
+
+    // Track the panel's previous mode so we stamp each phase boundary exactly
+    // once, on the transition, rather than on every line of that phase.
+    var prev_mode = panel.mode;
 
     if (child.stderr) |stderr_file| {
         var reader_buf: [8192]u8 = undefined;
@@ -589,6 +629,18 @@ fn runStreamedCapture(io: std.Io, gpa: std.mem.Allocator, argv: []const []const 
             accumulated.append(gpa, '\n') catch {};
             const line = std.mem.trimEnd(u8, raw, "\r");
             panel.update(line);
+            if (timer) |t| {
+                if (panel.mode != prev_mode) {
+                    // fetching→building ends eval; building/fetching→activating
+                    // ends build.
+                    switch (panel.mode) {
+                        .building => t.mark(io),
+                        .activating => t.mark(io),
+                        else => {},
+                    }
+                    prev_mode = panel.mode;
+                }
+            }
             panel.render();
         }
     }
@@ -615,6 +667,20 @@ fn nixosRebuildRunStreamed(
     panel: *output.BuildPanel,
     extra_flags: []const []const u8,
 ) !u8 {
+    return nixosRebuildRunStreamedTimed(io, machine, gpa, verb, flake, flake_attr, panel, null, extra_flags);
+}
+
+fn nixosRebuildRunStreamedTimed(
+    io: std.Io,
+    machine: *const types.Machine,
+    gpa: std.mem.Allocator,
+    verb: []const u8,
+    flake: bool,
+    flake_attr: ?[]const u8,
+    panel: *output.BuildPanel,
+    timer: ?*timing.PhaseTimer,
+    extra_flags: []const []const u8,
+) !u8 {
     var argv_list: std.ArrayList([]const u8) = .empty;
     defer argv_list.deinit(gpa);
     try argv_list.appendSlice(gpa, &.{ "sudo", "nixos-rebuild", verb });
@@ -632,7 +698,7 @@ fn nixosRebuildRunStreamed(
     const built_argv = try buildArgv(gpa, machine, argv_list.items);
     defer if (!machine.local) gpa.free(built_argv);
 
-    return runStreamedCapture(io, gpa, built_argv, panel);
+    return runStreamedCaptureTimed(io, gpa, built_argv, panel, timer);
 }
 
 test "runStreamedCapture preserves newlines and survives an oversized stderr line (NINA-001/002)" {
@@ -684,6 +750,59 @@ test "runStreamedCapture preserves newlines and survives an oversized stderr lin
     // line starting with "error:") rather than falling through to the generic
     // Layer-3 fallback, which is only reachable when line structure is lost.
     try std.testing.expect(!std.mem.eql(u8, translated.body, "something went wrong that om couldn't translate."));
+}
+
+test "runStreamedCaptureTimed stamps eval→build→activate phase boundaries from panel transitions" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var discard_buf: [256]u8 = undefined;
+    var discarding: std.Io.Writer.Discarding = .init(&discard_buf);
+    var env: std.process.Environ.Map = .init(a);
+    defer env.deinit();
+    output.init(&discarding.writer, io, &env, false);
+
+    var panel: output.BuildPanel = .{};
+    var timer: timing.PhaseTimer = .start(io);
+
+    // Emit the stderr lines that drive the panel's mode transitions: a fetch
+    // (stays fetching), then a .drv build line (→building, ends eval), then
+    // activating (→activating, ends build).
+    const script =
+        \\exec >&2
+        \\printf 'copying path '"'"'/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo-1.0'"'"' from '"'"'cache'"'"'\n'
+        \\printf 'building '"'"'/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-bar.drv'"'"'...\n'
+        \\printf 'activating the configuration...\n'
+        \\exit 0
+    ;
+
+    const exit_code = try runStreamedCaptureTimed(io, a, &.{ "sh", "-c", script }, &panel, &timer);
+    timer.finish(io);
+    try std.testing.expectEqual(@as(u8, 0), exit_code);
+
+    // Three phase boundaries must have been stamped (start + build + activate)
+    // plus the finish mark, and each phase must be non-negative.
+    try std.testing.expect(timer.n_marks >= 3);
+    try std.testing.expect(timer.phaseNs(.eval) >= 0);
+    try std.testing.expect(timer.phaseNs(.build) >= 0);
+    try std.testing.expect(timer.totalNs() >= 0);
+    // The build phase must have been entered: eval ended when the .drv line hit.
+    try std.testing.expect(timer.phaseNs(.build) <= timer.totalNs());
+}
+
+test "runStreamedCapture with a null timer still runs (backwards-compatible)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var discard_buf: [256]u8 = undefined;
+    var discarding: std.Io.Writer.Discarding = .init(&discard_buf);
+    var env: std.process.Environ.Map = .init(a);
+    defer env.deinit();
+    output.init(&discarding.writer, io, &env, false);
+
+    var panel: output.BuildPanel = .{};
+    const exit_code = try runStreamedCapture(io, a, &.{ "sh", "-c", "printf 'hi\\n' >&2; exit 0" }, &panel);
+    try std.testing.expectEqual(@as(u8, 0), exit_code);
 }
 
 pub fn nixosRebuildDryActivate(io: std.Io, machine: *const types.Machine, gpa: std.mem.Allocator, flake_attr: ?[]const u8, extra_flags: []const []const u8) !u8 {

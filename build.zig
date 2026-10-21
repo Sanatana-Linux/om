@@ -56,4 +56,23 @@ pub fn build(b: *std.Build) void {
     tests.root_module.addOptions("build_options", options);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+
+    // `zig build bench` runs the benchmark harness (src/bench.zig) which times
+    // om's own orchestration primitives — the streamed-capture read loop, the
+    // build-panel render path, the phase timer — so a regression in om's
+    // per-line overhead shows up as a number before it ever ships. This is
+    // separate from `test`: bench measures, test asserts.
+    const bench = b.addExecutable(.{
+        .name = "om-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    bench.root_module.addOptions("build_options", options);
+    const bench_run = b.addRunArtifact(bench);
+    const bench_step = b.step("bench", "Run orchestration benchmarks");
+    bench_step.dependOn(&bench_run.step);
 }

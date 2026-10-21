@@ -129,6 +129,10 @@ pub const BuildPanel = struct {
     active_len: usize = 0,
     mode: enum { fetching, building, activating } = .fetching,
     pulse_pos: u8 = 0,
+    // Monotonic timestamp (ns) when the panel first rendered. Used to draw the
+    // live elapsed clock on the bar line so a long build is visibly progressing
+    // even when the counters don't move.
+    started_ns: i128 = 0,
     // Position of the bright "head" block that sweeps along the fetching bar so
     // it visibly moves even when the completed count is unchanged (a long single
     // download). Advances on every render.
@@ -189,6 +193,10 @@ pub const BuildPanel = struct {
     pub fn render(self: *BuildPanel) void {
         if (!color_enabled) return;
 
+        // Stamp the start time on first render so the elapsed clock is anchored
+        // to when the build actually began, not to BuildPanel's zero-init.
+        if (self.started_ns == 0) self.started_ns = std.Io.Clock.awake.now(_io).toNanoseconds();
+
         // Up 2 lines to the name line (blank line is below header, name is next)
         p("\x1b[2A", .{});
 
@@ -209,6 +217,11 @@ pub const BuildPanel = struct {
         } else {
             self.drawCountedBar();
         }
+        // Live elapsed clock — the one indicator that always moves, so a long
+        // single download or a silent eval never reads as a hang.
+        const elapsed_ns = std.Io.Clock.awake.now(_io).toNanoseconds() - self.started_ns;
+        const elapsed_s = @as(f64, @floatFromInt(@max(0, elapsed_ns))) / 1e9;
+        p("   {s}{d:.0}s{s}", .{ c(DIM), elapsed_s, c(RESET) });
         p("\n", .{});
 
         flush();
@@ -289,11 +302,13 @@ pub const BuildPanel = struct {
         const after = line[idx + store.len ..];
         if (after.len < 33) return;
         var name = after[33..]; // skip 32-char hash + dash
+        // Trim the trailing quote/whitespace BEFORE stripping .drv: the nix line
+        // is "...-name.drv'" so the quote sits after the suffix — stripping first
+        // would never match and the panel would show "name.drv" instead of "name".
+        name = std.mem.trimEnd(u8, name, "' \t\r\n");
         if (is_drv) {
             if (std.mem.endsWith(u8, name, ".drv")) name = name[0 .. name.len - 4];
         }
-        // Trim trailing quote / whitespace
-        name = std.mem.trimEnd(u8, name, "' \t\r\n");
         const copy_len = @min(name.len, self.active.len);
         @memcpy(self.active[0..copy_len], name[0..copy_len]);
         self.active_len = copy_len;
@@ -508,6 +523,66 @@ test "sanitize strips CSI color sequences" {
     try std.testing.expectEqualStrings("kepr: 13.1 KiB", cleaned);
 }
 
+// BuildPanel's mode transitions are the signal exec.zig's phase timing keys off:
+// fetching→building ends the eval phase, *→activating ends the build phase.
+// These tests pin the exact stderr lines that trigger each transition so a
+// nixpkgs message-format change (or a parsing regression) fails loudly instead
+// of silently misattributing phase durations.
+test "BuildPanel: fetch lines keep fetching mode and count completions" {
+    var p_: BuildPanel = .{};
+    p_.update("these 3 paths will be fetched (12.3 MiB download, 45.6 MiB unpacked)");
+    try std.testing.expectEqual(@as(u32, 3), p_.total);
+    try std.testing.expectEqual(@as(f32, 12.3), p_.total_mb);
+    p_.update("copying path '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo-1.0' from 'cache'");
+    try std.testing.expectEqual(@as(u32, 1), p_.completed);
+    try std.testing.expect(p_.mode == .fetching);
+    p_.update("fetching path '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-bar-2.0'");
+    try std.testing.expectEqual(@as(u32, 2), p_.completed);
+    try std.testing.expect(p_.mode == .fetching);
+}
+
+test "BuildPanel: a .drv build line flips mode to building" {
+    var p_: BuildPanel = .{};
+    p_.update("building '/nix/store/cccccccccccccccccccccccccccccccc-baz.drv'");
+    try std.testing.expect(p_.mode == .building);
+    // The active name must strip the store hash, the .drv suffix, and the
+    // trailing quote.
+    try std.testing.expectEqualStrings("baz", p_.active[0..p_.active_len]);
+}
+
+test "BuildPanel: activating line flips to activating and completes the bar" {
+    var p_: BuildPanel = .{};
+    p_.total = 10;
+    p_.completed = 4;
+    p_.update("activating the configuration...");
+    try std.testing.expect(p_.mode == .activating);
+    try std.testing.expectEqual(p_.total, p_.completed);
+}
+
+test "BuildPanel: unrelated lines change nothing" {
+    var p_: BuildPanel = .{};
+    p_.total = 5;
+    p_.completed = 2;
+    const mode_before = p_.mode;
+    p_.update("warning: something nix says that matches no pattern");
+    try std.testing.expect(p_.mode == mode_before);
+    try std.testing.expectEqual(@as(u32, 2), p_.completed);
+}
+
+test "applyPhaseSummary emits a dim detail line and skips empty summaries" {
+    var writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer writer.deinit();
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    init(&writer.writer, std.testing.io, &env, false);
+
+    applyPhaseSummary("");
+    try std.testing.expectEqual(@as(usize, 0), writer.written().len);
+
+    applyPhaseSummary("eval 1.2s · build 34.1s");
+    try std.testing.expect(std.mem.indexOf(u8, writer.written(), "eval 1.2s") != null);
+}
+
 test "sanitize strips bare control bytes but keeps newline and tab" {
     const cleaned = try sanitize(std.testing.allocator, "line one\x07\nnext\ttab\x1b]0;evil title\x07 done");
     defer std.testing.allocator.free(cleaned);
@@ -682,6 +757,14 @@ pub fn applyDone(gen: u32, elapsed_ms: u64, after_failure: bool) void {
         p("{s}{s}generation {s}{d}{s}\n", .{ face, hdr(), c(BOLD), gen, c(RESET) });
     }
     p("{s}{s}rebuild succeeded{s}\n", .{ hdr(), c(GREEN), c(RESET) });
+}
+
+// Per-phase breakdown printed right after applyDone's total. `summary` is the
+// pre-rendered "eval 1.2s · build 34.1s · activate 2.0s" line from timing.zig;
+// printed dim so it reads as detail, not a second headline.
+pub fn applyPhaseSummary(summary: []const u8) void {
+    if (summary.len == 0) return;
+    p("   {s}{s}{s}\n", .{ c(DIM), summary, c(RESET) });
 }
 
 pub fn applyDry(machine: []const u8) void {

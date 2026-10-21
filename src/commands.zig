@@ -9,6 +9,7 @@ const output = @import("output.zig");
 const exec = @import("exec.zig");
 const api = @import("api.zig");
 const search_tui = @import("search.zig");
+const timing = @import("timing.zig");
 const version = @import("version.zig");
 
 const UPDATE_URL = "https://kepr.uk/api/nina/releases/latest";
@@ -112,12 +113,22 @@ pub fn apply(ctx: Ctx) !void {
     output.buildPanelInit();
     const start = std.Io.Clock.awake.now(ctx.io);
 
+    // Phase timing: nixos-rebuild is a black box from om's side. Without a
+    // per-phase breakdown there's no way to tell eval time from fetch/build
+    // time from activation time — the exact data needed to spot om's own
+    // orchestration overhead. The timer stamps phase boundaries from signals
+    // already visible to us: the rebuild subprocess owns the whole span, so
+    // we bracket it and let the panel's stderr parsing tell us which phase
+    // we're in. eval = subprocess spawn → first build/fetch line; activate =
+    // "activating the configuration" line → exit.
     var panel = output.BuildPanel{};
-    const code = exec.nixosRebuildSwitchWithPanel(ctx.io, &ctx.machine, ctx.gpa, &panel, flake_attr, ctx.passthrough) catch |e| {
+    var timer = timing.PhaseTimer.start(ctx.io);
+    const code = exec.nixosRebuildSwitchWithPanelTimed(ctx.io, &ctx.machine, ctx.gpa, &panel, &timer, flake_attr, ctx.passthrough) catch |e| {
         output.buildPanelClear();
         exec.markApplyFailed(ctx.io, ctx.environ);
         return e;
     };
+    timer.finish(ctx.io);
     output.buildPanelClear();
 
     if (code != 0) {
@@ -138,6 +149,10 @@ pub fn apply(ctx: Ctx) !void {
     const gen = exec.getCurrentGeneration(ctx.gpa, ctx.io, &ctx.machine) catch 0;
     const after_failure = exec.takeApplyFailed(ctx.io, ctx.environ);
     output.applyDone(gen, elapsed, after_failure);
+    // Per-phase breakdown so a slow rebuild shows where the time went (eval vs
+    // fetch/build vs activation) instead of one opaque total.
+    var tbuf: [96]u8 = undefined;
+    output.applyPhaseSummary(timer.summary(&tbuf));
     // Show any nix warnings collected during the build (dim yellow, after success line).
     const warnings = errors.extractWarnings(ctx.gpa, errors.getBuildStderr()) catch &.{};
     defer {
