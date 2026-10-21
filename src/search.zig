@@ -245,6 +245,16 @@ pub fn run(
                 switch (buf[2]) {
                     'A' => if (selection > 0) { selection -= 1; }, // up
                     'B' => if (selection + 1 < resultCount(packages, opts, mode)) { selection += 1; }, // down
+                    // Page Up/Down arrive as ESC [ 5 ~ / ESC [ 6 ~ — jump a full
+                    // page (RESULT_ROWS) so long result sets are quick to scan.
+                    '5', '6' => if (n >= 4 and buf[3] == '~') {
+                        const count = resultCount(packages, opts, mode);
+                        if (buf[2] == '5') {
+                            selection -|= RESULT_ROWS;
+                        } else if (count > 0) {
+                            selection = @min(selection + RESULT_ROWS, count - 1);
+                        }
+                    },
                     else => {},
                 }
             } else switch (buf[0]) {
@@ -556,11 +566,11 @@ fn renderWidget(query: []const u8, packages: []types.NixPackage, opts: []api.Nix
     // Controls + padding to reach WIDGET_LINES.
     output.raw(CLR);
     if (mode == .packages) {
-        output.p("{s}{s} install  {s} info  {s}[up/down]{s} nav  {s} cancel\n", .{
-            GUTTER, keyHint("enter"), keyHint("tab"), DIM, RST, keyHint("esc"),
+        output.p("{s}{s} install  {s} info  {s}[up/down]{s} nav  {s}[pgup/pgdn]{s} page  {s} cancel\n", .{
+            GUTTER, keyHint("enter"), keyHint("tab"), DIM, RST, DIM, RST, keyHint("esc"),
         });
     } else {
-        output.p("{s}{s}[up/down]{s} nav  {s} cancel\n", .{ GUTTER, DIM, RST, keyHint("esc") });
+        output.p("{s}{s}[up/down]{s} nav  {s}[pgup/pgdn]{s} page  {s} cancel\n", .{ GUTTER, DIM, RST, DIM, RST, keyHint("esc") });
     }
     // Padding to reach WIDGET_LINES. Layout budget so far: header(1) + blank(1)
     // + RESULT_ROWS + rule(1) + DETAIL_LINES + blank(1) + controls(1) =
