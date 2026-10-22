@@ -242,7 +242,63 @@ fn matchesQuery(pkg: types.NixPackage, query: []const u8) bool {
         containsInsensitive(pkg.description, query);
 }
 
+// Exported for the benchmark harness — the case-insensitive substring match is
+// the per-keystroke hot path (3 calls × 110k packages per keystroke).
+pub const searchTesting = struct {
+    pub const matches = matchesQuery;
+    pub const contains = containsInsensitive;
+    pub const filter = filterIndex;
+    pub const loadBin = loadBinIndex;
+};
+
+// Case-insensitive substring match. This is the per-keystroke hot path: the
+// search widget calls it 3× (attr, pname, description) for each of 110k+
+// packages on every keystroke. The naive byte-at-a-time scan is O(n·m) with a
+// toLower per byte-pair; the optimized version lowers the needle once (caller
+// passes it pre-lowered via lowerNeedle), then uses SIMD indexOfScalar to jump
+// directly to candidate first-bytes instead of testing every position.
 fn containsInsensitive(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+
+    // Lowercase the needle once. The buffer is stack-fixed; needles longer than
+    // this fall back to the scan path (a query that long is not a real query).
+    var nbuf: [256]u8 = undefined;
+    if (needle.len > nbuf.len) return containsInsensitiveScan(haystack, needle);
+    const n = needle.len;
+    for (needle, 0..) |ch, j| nbuf[j] = std.ascii.toLower(ch);
+    const lower_needle = nbuf[0..n];
+
+    // Jump to the next position whose first byte matches the needle's first
+    // byte (either case), so we only run the inner compare at real candidates
+    // instead of every offset. indexOfAny is SIMD-accelerated in ReleaseFast.
+    const lo = lower_needle[0];
+    const hi = if (lo >= 'a' and lo <= 'z') lo - 32 else lo;
+    const last_start = haystack.len - n; // n <= haystack.len, so no underflow
+    var pos: usize = 0;
+    while (pos <= last_start) {
+        // Find next candidate first-byte (either case) within [pos, last_start].
+        const window = haystack[pos .. last_start + 1];
+        const rel = std.mem.indexOfAny(u8, window, &[_]u8{ lo, hi }) orelse return false;
+        pos += rel;
+        if (pos > last_start) return false;
+        // Compare the rest case-insensitively.
+        var matched = true;
+        for (lower_needle[1..], 1..) |ch, j| {
+            if (std.ascii.toLower(haystack[pos + j]) != ch) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) return true;
+        pos += 1;
+    }
+    return false;
+}
+
+// The original O(n·m) scan, kept for needles too long to lowercase on the stack
+// (a pathological query, not a real one). Behavior-identical to the fast path.
+fn containsInsensitiveScan(haystack: []const u8, needle: []const u8) bool {
     if (needle.len == 0) return true;
     if (needle.len > haystack.len) return false;
     var i: usize = 0;
@@ -664,4 +720,44 @@ test "filterOptions returns no match for a query that isn't a substring of any o
     const opts = try filterOptions(std.testing.allocator, fixture, "postgres");
     defer std.testing.allocator.free(opts);
     try std.testing.expectEqual(@as(usize, 0), opts.len);
+}
+
+test "containsInsensitive matches the original scan on every edge case" {
+    const cases = [_][2][]const u8{
+        .{ "hello world", "WORLD" }, // pure case difference
+        .{ "hello world", "hello" }, // prefix
+        .{ "hello world", "world" }, // suffix
+        .{ "hello world", "lo wo" }, // middle
+        .{ "aaaa", "aa" }, // overlapping candidates (must find at 0, 1, or 2)
+        .{ "aaaa", "aaa" }, // overlapping, longer needle
+        .{ "abcabcabc", "abc" }, // repeated candidates
+        .{ "ABC", "abc" }, // all-caps haystack
+        .{ "abc", "ABC" }, // all-caps needle
+        .{ "abc", "abc" }, // exact
+        .{ "abc", "abcd" }, // needle longer than haystack
+        .{ "abc", "" }, // empty needle matches
+        .{ "", "" }, // both empty
+        .{ "a", "a" }, // single char
+        .{ "a", "b" }, // single char no match
+        .{ "MixedCaseString", "mixedcase" }, // mixed
+        .{ "no-match-here", "xyz" }, // absent
+        .{ "trailing", "ing" }, // ends exactly at boundary
+        .{ "ripgrep-all 0.10.0", "0.10" }, // digits + dots
+        .{ "-leading-dash", "-lead" }, // leading dash
+    };
+    for (cases) |c| {
+        const fast = containsInsensitive(c[0], c[1]);
+        const slow = containsInsensitiveScan(c[0], c[1]);
+        try std.testing.expectEqual(slow, fast);
+    }
+}
+
+test "containsInsensitive: long needle falls back to the scan path without crashing" {
+    // A needle over the 256-byte stack buffer must still match correctly.
+    var big: [300]u8 = undefined;
+    @memset(&big, 'x');
+    big[299] = 'y';
+    const hay = "prefix " ++ ("x" ** 299 ++ "y") ++ " suffix";
+    try std.testing.expect(containsInsensitive(hay, &big));
+    try std.testing.expectEqual(containsInsensitiveScan(hay, &big), containsInsensitive(hay, &big));
 }

@@ -15,6 +15,8 @@
 const std = @import("std");
 const output = @import("output.zig");
 const timing = @import("timing.zig");
+const api = @import("api.zig");
+const types = @import("types.zig");
 
 fn nowNs(io: std.Io) i128 {
     return std.Io.Clock.awake.now(io).toNanoseconds();
@@ -104,6 +106,76 @@ pub fn main(startup: std.process.Init) !void {
         }
         const selapsed = nowNs(io) - sstart;
         std.debug.print("timer.summary       {d:>8} calls  {d:>8.2} ms  {d:>6.1} ns/call\n", .{ N, ms(selapsed), @as(f64, @floatFromInt(selapsed)) / N });
+    }
+
+    // --- Bench 4: search filter — the per-keystroke hot path ------------------
+    // 110k+ packages, filtered on every keystroke via matchesQuery →
+    // containsInsensitive (3 calls per package: attr, pname, description). This
+    // is the latency the user feels between keypress and results. Load the REAL
+    // binary index when present (its description/attr byte distribution is what
+    // actually exercises the matcher); fall back to a synthetic corpus so the
+    // bench still runs on a machine without a built index.
+    {
+        var pkgs: []types.NixPackage = &.{};
+        var used_real = false;
+        // Real index lives at ~/.cache/om/packages-<rev>.bin. Glob for it.
+        if (startup.environ_map.get("HOME")) |home| {
+            const dir_path = try std.fmt.allocPrint(gpa, "{s}/.cache/om", .{home});
+            defer gpa.free(dir_path);
+            var dir = std.Io.Dir.openDir(.cwd(), io, dir_path, .{ .iterate = true }) catch null;
+            if (dir) |*d| {
+                defer d.close(io);
+                var it = d.iterate();
+                var best: ?[]u8 = null;
+                while (it.next(io) catch null) |ent| {
+                    if (ent.kind == .file and std.mem.startsWith(u8, ent.name, "packages-") and std.mem.endsWith(u8, ent.name, ".bin")) {
+                        const full = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir_path, ent.name });
+                        if (best) |b| gpa.free(b);
+                        best = full;
+                    }
+                }
+                if (best) |bpath| {
+                    defer gpa.free(bpath);
+                    if (api.searchTesting.loadBin(io, bpath) catch null) |real| {
+                        if (real.len > 0) {
+                            pkgs = real;
+                            used_real = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!used_real) {
+            // Synthetic fallback matching the real index's shape.
+            const NPKGS = 110_496;
+            const synth = try gpa.alloc(types.NixPackage, NPKGS);
+            for (synth, 0..) |*p, i| {
+                p.* = .{
+                    .attr = try std.fmt.allocPrint(gpa, "pkg-{d}", .{i}),
+                    .pname = try std.fmt.allocPrint(gpa, "pkgname-{d}", .{i}),
+                    .version = "1.0",
+                    .description = try std.fmt.allocPrint(gpa, "A package for data processing number {d} with more description words here", .{i}),
+                };
+            }
+            pkgs = synth;
+        }
+        std.debug.print("  (search corpus: {s}, {d} packages)\n", .{ if (used_real) "real index" else "synthetic", pkgs.len });
+
+        // Two queries: one common (matches many — worst case for the first-byte
+        // skip) and one rare (matches few — the realistic search case).
+        const PASSES = 5;
+        for ([_][]const u8{ "the", "zzqwxv-nomatch" }) |q| {
+            const start = nowNs(io);
+            var matched: usize = 0;
+            var pass: usize = 0;
+            while (pass < PASSES) : (pass += 1) {
+                const results = try api.searchTesting.filter(gpa, pkgs, q);
+                matched = results.len;
+                gpa.free(results);
+            }
+            const elapsed = nowNs(io) - start;
+            std.debug.print("search.filter[{s}] {d:>8} pkgs  {d:>7.2} ms/pass  ({d} matched)\n", .{ q, pkgs.len, ms(elapsed) / PASSES, matched });
+        }
     }
 
     std.debug.print("{s:-<60}\n", .{""});
