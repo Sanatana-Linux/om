@@ -126,12 +126,35 @@ pub fn main(startup: std.process.Init) !void {
             if (dir) |*d| {
                 defer d.close(io);
                 var it = d.iterate();
+                // Prefer the index matching the current rev marker; fall back to
+                // the lexicographically greatest name (which sorts with the rev).
                 var best: ?[]u8 = null;
+                const rev: ?[]const u8 = blk: {
+                    const rp = try std.fmt.allocPrint(gpa, "{s}/rev", .{dir_path});
+                    defer gpa.free(rp);
+                    const raw = std.Io.Dir.readFileAlloc(.cwd(), io, rp, gpa, .unlimited) catch break :blk null;
+                    const trimmed = std.mem.trim(u8, raw, " \r\n\t");
+                    if (trimmed.len == 0) break :blk null;
+                    break :blk trimmed;
+                };
                 while (it.next(io) catch null) |ent| {
                     if (ent.kind == .file and std.mem.startsWith(u8, ent.name, "packages-") and std.mem.endsWith(u8, ent.name, ".bin")) {
-                        const full = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir_path, ent.name });
-                        if (best) |b| gpa.free(b);
-                        best = full;
+                        // If we know the rev, only accept the exact match.
+                        if (rev) |r| {
+                            const want = try std.fmt.allocPrint(gpa, "packages-{s}.bin", .{r});
+                            defer gpa.free(want);
+                            if (!std.mem.eql(u8, ent.name, want)) continue;
+                        }
+                        if (best) |b| {
+                            // Keep the lexicographically greatest (no-rev case).
+                            if (rev == null and std.mem.lessThan(u8, std.fs.path.basename(b), ent.name)) {
+                                const full = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir_path, ent.name });
+                                gpa.free(b);
+                                best = full;
+                            }
+                        } else {
+                            best = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir_path, ent.name });
+                        }
                     }
                 }
                 if (best) |bpath| {
@@ -140,6 +163,7 @@ pub fn main(startup: std.process.Init) !void {
                         if (real.len > 0) {
                             pkgs = real;
                             used_real = true;
+                            std.debug.print("  (loaded index: {s})\n", .{std.fs.path.basename(bpath)});
                         }
                     }
                 }
@@ -162,19 +186,23 @@ pub fn main(startup: std.process.Init) !void {
         std.debug.print("  (search corpus: {s}, {d} packages)\n", .{ if (used_real) "real index" else "synthetic", pkgs.len });
 
         // Two queries: one common (matches many — worst case for the first-byte
-        // skip) and one rare (matches few — the realistic search case).
-        const PASSES = 5;
+        // skip) and one rare (matches few — the realistic search case). Report
+        // the MINIMUM over N passes: scheduler/page-fault noise is strictly
+        // additive, so the min is the stable estimator of the true cost.
+        const PASSES = 20;
         for ([_][]const u8{ "the", "zzqwxv-nomatch" }) |q| {
-            const start = nowNs(io);
             var matched: usize = 0;
+            var best_ns: i128 = std.math.maxInt(i128);
             var pass: usize = 0;
             while (pass < PASSES) : (pass += 1) {
+                const start = nowNs(io);
                 const results = try api.searchTesting.filter(gpa, pkgs, q);
+                const elapsed = nowNs(io) - start;
+                if (elapsed < best_ns) best_ns = elapsed;
                 matched = results.len;
                 gpa.free(results);
             }
-            const elapsed = nowNs(io) - start;
-            std.debug.print("search.filter[{s}] {d:>8} pkgs  {d:>7.2} ms/pass  ({d} matched)\n", .{ q, pkgs.len, ms(elapsed) / PASSES, matched });
+            std.debug.print("search.filter[{s}] {d:>8} pkgs  {d:>7.2} ms/pass (min of {d})  ({d} matched)\n", .{ q, pkgs.len, ms(best_ns), PASSES, matched });
         }
     }
 

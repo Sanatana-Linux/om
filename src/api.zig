@@ -254,9 +254,10 @@ pub const searchTesting = struct {
 // Case-insensitive substring match. This is the per-keystroke hot path: the
 // search widget calls it 3× (attr, pname, description) for each of 110k+
 // packages on every keystroke. The naive byte-at-a-time scan is O(n·m) with a
-// toLower per byte-pair; the optimized version lowers the needle once (caller
-// passes it pre-lowered via lowerNeedle), then uses SIMD indexOfScalar to jump
-// directly to candidate first-bytes instead of testing every position.
+// toLower per byte-pair; this version lowers the needle once into a stack
+// buffer, then uses indexOfAny to jump directly to candidate first-bytes
+// (either case) instead of testing every position. The win is algorithmic —
+// fewer inner-compare entries — not SIMD: indexOfAny is a scalar double loop.
 fn containsInsensitive(haystack: []const u8, needle: []const u8) bool {
     if (needle.len == 0) return true;
     if (needle.len > haystack.len) return false;
@@ -266,12 +267,13 @@ fn containsInsensitive(haystack: []const u8, needle: []const u8) bool {
     var nbuf: [256]u8 = undefined;
     if (needle.len > nbuf.len) return containsInsensitiveScan(haystack, needle);
     const n = needle.len;
+    std.debug.assert(n > 0); // guaranteed by the early return above
     for (needle, 0..) |ch, j| nbuf[j] = std.ascii.toLower(ch);
     const lower_needle = nbuf[0..n];
 
     // Jump to the next position whose first byte matches the needle's first
     // byte (either case), so we only run the inner compare at real candidates
-    // instead of every offset. indexOfAny is SIMD-accelerated in ReleaseFast.
+    // instead of every offset.
     const lo = lower_needle[0];
     const hi = if (lo >= 'a' and lo <= 'z') lo - 32 else lo;
     const last_start = haystack.len - n; // n <= haystack.len, so no underflow
@@ -760,4 +762,40 @@ test "containsInsensitive: long needle falls back to the scan path without crash
     const hay = "prefix " ++ ("x" ** 299 ++ "y") ++ " suffix";
     try std.testing.expect(containsInsensitive(hay, &big));
     try std.testing.expectEqual(containsInsensitiveScan(hay, &big), containsInsensitive(hay, &big));
+}
+
+test "containsInsensitive: stack-buffer boundary needles 255/256/257 bytes" {
+    // Pin the exact nbuf boundary so a refactor of the buffer size can't
+    // silently regress it: 255 and 256 must use the fast path, 257 must fall
+    // back, and all three must agree with the scan.
+    inline for (.{ 255, 256, 257 }) |n| {
+        var needle: [n]u8 = undefined;
+        @memset(&needle, 'q');
+        needle[n - 1] = 'Z'; // uppercase tail to exercise case folding at the end
+        const hay = "start " ++ ("q" ** (n - 1) ++ "z") ++ " end";
+        try std.testing.expectEqual(containsInsensitiveScan(hay, &needle), containsInsensitive(hay, &needle));
+        try std.testing.expect(containsInsensitive(hay, &needle));
+        // And the absent case.
+        try std.testing.expectEqual(containsInsensitiveScan("no q's here", &needle), containsInsensitive("no q's here", &needle));
+    }
+}
+
+test "containsInsensitive: non-ASCII bytes are case-fold identical to the scan" {
+    // std.ascii.toLower is identity outside [A-Z], so the pre-lowered fast path
+    // and the per-byte scan must agree on non-ASCII / UTF-8 input. Pin that
+    // contract against a future move to full Unicode folding.
+    const cases = [_][2][]const u8{
+        .{ "café au lait", "CAFÉ" }, // accented, uppercase needle
+        .{ "café", "café" }, // exact non-ASCII
+        .{ "München", "mÜnch" }, // mixed case, umlaut
+        .{ "price is €50", "€5" }, // multi-byte currency
+        .{ "\xff\xfe binary \xff\xfe", "\xFF\xFE" }, // high bytes, either case of nothing
+        .{ "naïve", "naïve" }, // diaeresis
+    };
+    for (cases) |c| {
+        try std.testing.expectEqual(containsInsensitiveScan(c[0], c[1]), containsInsensitive(c[0], c[1]));
+    }
+    // A needle whose first byte is non-ASCII must still drive the skip.
+    try std.testing.expect(containsInsensitive("xx€yy", "€Y"));
+    try std.testing.expectEqual(containsInsensitiveScan("xx€yy", "€Y"), containsInsensitive("xx€yy", "€Y"));
 }
