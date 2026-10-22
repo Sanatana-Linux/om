@@ -129,6 +129,21 @@ pub const BuildPanel = struct {
     active_len: usize = 0,
     mode: enum { fetching, building, activating } = .fetching,
     pulse_pos: u8 = 0,
+    // --raw: show the verbatim last nix stderr line, replaced in place on each
+    // update, instead of the abstracted progress bar. This preserves the
+    // diagnostic content (kernel rebuilds, CUDA cache misses) that the bar
+    // hides, matching what a bare `nixos-rebuild switch` flashes on screen.
+    raw: bool = false,
+    // The most recent stderr line, verbatim (trimmed). Only meaningful in raw
+    // mode; bounded so a pathological line can't grow unbounded. 1024 is wide
+    // enough for the long builder lines (CUDA/kernel diagnostics) that are the
+    // whole reason for raw mode.
+    last_line: [1024]u8 = [_]u8{0} ** 1024,
+    last_line_len: usize = 0,
+    // Terminal columns, detected once on first render (raw mode). A raw line
+    // wider than the terminal would wrap onto a second row, and the one-line
+    // in-place redraw can't clear what it wrapped — so renderRaw clips.
+    term_cols: u16 = 0,
     // Monotonic timestamp (ns) when the panel first rendered. Used to draw the
     // live elapsed clock on the bar line so a long build is visibly progressing
     // even when the counters don't move.
@@ -141,6 +156,17 @@ pub const BuildPanel = struct {
     const BAR_WIDTH = 28;
 
     pub fn update(self: *BuildPanel, line: []const u8) void {
+        // In raw mode the goal is fidelity, not abstraction: stash the verbatim
+        // line (trimmed of trailing whitespace) so render can show exactly what
+        // nix just said, then fall through to the normal parse so the phase
+        // timer (which keys off mode transitions) keeps working.
+        if (self.raw) {
+            const t = std.mem.trimEnd(u8, line, " \t\r");
+            const n = @min(t.len, self.last_line.len);
+            @memcpy(self.last_line[0..n], t[0..n]);
+            self.last_line_len = n;
+        }
+
         // "these N paths will be fetched (X MiB download, Y MiB unpacked)"
         if (std.mem.indexOf(u8, line, "paths will be fetched") != null) {
             if (parseAfterWord(line, "these ")) |n_str| {
@@ -197,6 +223,11 @@ pub const BuildPanel = struct {
         // to when the build actually began, not to BuildPanel's zero-init.
         if (self.started_ns == 0) self.started_ns = std.Io.Clock.awake.now(_io).toNanoseconds();
 
+        if (self.raw) {
+            self.renderRaw();
+            return;
+        }
+
         // Up 2 lines to the name line (blank line is below header, name is next)
         p("\x1b[2A", .{});
 
@@ -225,6 +256,44 @@ pub const BuildPanel = struct {
         p("\n", .{});
 
         flush();
+    }
+
+    // Raw mode: one line, redrawn in place with the verbatim last nix stderr
+    // line plus the elapsed clock. This is the same single-line-replace pattern
+    // a bare `nixos-rebuild switch` uses, so the user sees the actual builder
+    // output (kernel rebuilds, CUDA cache misses) instead of an abstraction.
+    // buildPanelInit emits 1 line for raw mode; we move up 1 to overwrite it.
+    fn renderRaw(self: *BuildPanel) void {
+        p("\x1b[1A", .{}); // up 1 to the raw line
+        p("\r\x1b[K", .{}); // clear the line
+        const line = self.last_line[0..self.last_line_len];
+        const elapsed_ns = std.Io.Clock.awake.now(_io).toNanoseconds() - self.started_ns;
+        const elapsed_s = @as(f64, @floatFromInt(@max(0, elapsed_ns))) / 1e9;
+        // Reserve the "   " prefix + "   Ns" clock, so the whole row stays
+        // within term_cols and never wraps (a wrapped line breaks the one-line
+        // redraw). Detect the width once; fall back to 80 if it can't be read.
+        if (self.term_cols == 0) self.term_cols = detectTermCols();
+        const budget: usize = if (self.term_cols > 20) self.term_cols - 20 else 60;
+        const shown = if (line.len > budget) line[0..budget] else line;
+        if (shown.len > 0) {
+            p("   {s}{s}{s}", .{ c(DIM), shown, c(RESET) });
+        } else {
+            p("   {s}working…{s}", .{ c(DIM), c(RESET) });
+        }
+        p("   {s}{d:.0}s{s}", .{ c(DIM), elapsed_s, c(RESET) });
+        p("\n", .{});
+        flush();
+    }
+
+    fn detectTermCols() u16 {
+        var ws: std.posix.winsize = .{ .row = 0, .col = 0, .xpixel = 0, .ypixel = 0 };
+        const result = _io.operate(.{ .device_io_control = .{
+            .file = std.Io.File.stdout(),
+            .code = std.posix.T.IOCGWINSZ,
+            .arg = &ws,
+        } }) catch return 80;
+        if (result.device_io_control < 0 or ws.col == 0) return 80;
+        return ws.col;
     }
 
     fn drawCountedBar(self: *BuildPanel) void {
@@ -327,9 +396,17 @@ fn indexOfSpace(s: []const u8) ?usize {
     return null;
 }
 
-pub fn buildPanelInit() void {
+// Reserve vertical space for the panel before the first render. Normal mode
+// draws 3 lines (blank, name, bar); raw mode draws 1 (the last-builder line),
+// so reserve only what each will overwrite. Mismatched reservation leaves the
+// cursor on the wrong row and the in-place redraw corrupts the screen.
+pub fn buildPanelInit(raw_mode: bool) void {
     if (!color_enabled) return;
-    p("\n\n\n", .{});
+    if (raw_mode) {
+        p("\n", .{});
+    } else {
+        p("\n\n\n", .{});
+    }
     flush();
 }
 
@@ -567,6 +644,31 @@ test "BuildPanel: unrelated lines change nothing" {
     p_.update("warning: something nix says that matches no pattern");
     try std.testing.expect(p_.mode == mode_before);
     try std.testing.expectEqual(@as(u32, 2), p_.completed);
+}
+
+test "BuildPanel raw mode: captures the verbatim last line and still tracks mode" {
+    // Raw mode exists to surface the exact line nix just printed (kernel rebuilds,
+    // CUDA cache misses), which the abstracted bar would hide. It must capture the
+    // verbatim line AND keep the mode transitions the phase timer depends on.
+    var p_: BuildPanel = .{ .raw = true };
+    // A line the parser would otherwise ignore must still be captured verbatim.
+    p_.update("kernel-modules> patching sources");
+    try std.testing.expectEqualStrings("kernel-modules> patching sources", p_.last_line[0..p_.last_line_len]);
+    // Trailing whitespace is trimmed.
+    p_.update("nvidia> cannot substitite, building locally   \t");
+    try std.testing.expectEqualStrings("nvidia> cannot substitite, building locally", p_.last_line[0..p_.last_line_len]);
+    // Mode transitions still fire so exec.zig's phase timing works in raw mode.
+    p_.update("building '/nix/store/cccccccccccccccccccccccccccccccc-baz.drv'");
+    try std.testing.expect(p_.mode == .building);
+    p_.update("activating the configuration...");
+    try std.testing.expect(p_.mode == .activating);
+}
+
+test "BuildPanel raw mode: bounds a pathological long line" {
+    var p_: BuildPanel = .{ .raw = true };
+    const long = "x" ** 2000;
+    p_.update(long);
+    try std.testing.expectEqual(@as(usize, 1024), p_.last_line_len);
 }
 
 test "applyPhaseSummary emits a dim detail line and skips empty summaries" {
@@ -1279,7 +1381,7 @@ pub fn help() void {
     for (cmds) |cmd| {
         p("   {s:<18}  {s}{s}{s}\n", .{ cmd[0], c(DIM), cmd[1], c(RESET) });
     }
-    p("\n   {s}flags: --on <machine>  --dry  --check  --no-apply  --last <n>  --all  --json  --yes  --version{s}\n", .{ c(DIM), c(RESET) });
+    p("\n   {s}flags: --on <machine>  --dry  --check  --no-apply  --last <n>  --all  --json  --yes  --raw  --version{s}\n", .{ c(DIM), c(RESET) });
 }
 
 // Render a grouped command's subcommand list, shown when the group is invoked

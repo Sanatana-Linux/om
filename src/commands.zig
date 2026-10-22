@@ -37,6 +37,7 @@ pub const Ctx = struct {
     last: u32,
     json: bool,
     user: bool, // --user: operate on user (vs system) services
+    raw: bool, // --raw: build panel shows the verbatim last builder line, replaced in place
 };
 
 // A system is flake-managed when the config says so OR a flake.nix is present in
@@ -110,7 +111,7 @@ pub fn apply(ctx: Ctx) !void {
     }
 
     output.applyStart(ctx.machine.name);
-    output.buildPanelInit();
+    output.buildPanelInit(ctx.raw);
     const start = std.Io.Clock.awake.now(ctx.io);
 
     // Phase timing: nixos-rebuild is a black box from om's side. Without a
@@ -121,7 +122,7 @@ pub fn apply(ctx: Ctx) !void {
     // we bracket it and let the panel's stderr parsing tell us which phase
     // we're in. eval = subprocess spawn → first build/fetch line; activate =
     // "activating the configuration" line → exit.
-    var panel = output.BuildPanel{};
+    var panel = output.BuildPanel{ .raw = ctx.raw };
     var timer = timing.PhaseTimer.start(ctx.io);
     const code = exec.nixosRebuildSwitchWithPanelTimed(ctx.io, &ctx.machine, ctx.gpa, &panel, &timer, flake_attr, ctx.passthrough) catch |e| {
         output.buildPanelClear();
@@ -967,9 +968,9 @@ pub fn upgrade(ctx: Ctx) !void {
         _ = exec.channelUpdate(ctx.io, &ctx.machine, ctx.gpa) catch {};
     }
     output.printSubstep("rebuilding", .{});
-    output.buildPanelInit();
+    output.buildPanelInit(ctx.raw);
     const start = std.Io.Clock.awake.now(ctx.io);
-    var panel = output.BuildPanel{};
+    var panel = output.BuildPanel{ .raw = ctx.raw };
     const code = exec.nixosRebuildSwitchWithPanel(ctx.io, &ctx.machine, ctx.gpa, &panel, flake_attr, ctx.passthrough) catch |e| {
         output.buildPanelClear();
         return e;

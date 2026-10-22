@@ -25,6 +25,7 @@ const Args = struct {
     last: u32 = 50,
     user: bool = false,
     yes: bool = false, // bypass output.confirm() for scripted/automated invocations
+    raw: bool = false, // --raw: show the verbatim last builder line instead of the abstracted progress bar
 };
 
 pub fn main(startup: std.process.Init) !void {
@@ -96,6 +97,7 @@ pub fn main(startup: std.process.Init) !void {
             .last = args.last,
             .json = args.json,
             .user = args.user,
+            .raw = args.raw,
         };
         if (std.mem.eql(u8, args.command, "setup")) {
             commands.setup(ca, io, startup.environ_map) catch |err| {
@@ -177,6 +179,7 @@ pub fn main(startup: std.process.Init) !void {
         .last = args.last,
         .json = args.json,
         .user = args.user,
+        .raw = args.raw,
     };
 
     dispatch(ctx, args.command) catch |err| {
@@ -293,6 +296,10 @@ fn parseArgs(arena: std.mem.Allocator, argv: []const [:0]const u8) !Args {
             result.json = true;
         } else if (std.mem.eql(u8, a, "--yes")) {
             result.yes = true;
+        } else if (std.mem.eql(u8, a, "--raw")) {
+            // --raw: build panel shows the verbatim last nix stderr line,
+            // replaced in place, instead of the abstracted progress bar.
+            result.raw = true;
         } else if (std.mem.eql(u8, a, "--last")) {
             i += 1;
             if (i < argv.len) result.last = std.fmt.parseInt(u32, argv[i], 10) catch 50;
@@ -372,6 +379,20 @@ test "parse args forwards apply --show-trace" {
     defer gpa.free(args.rest);
     defer gpa.free(args.passthrough);
     try std.testing.expectEqualStrings("apply", args.command);
+    try std.testing.expectEqual(@as(usize, 1), args.passthrough.len);
+    try std.testing.expectEqualStrings("--show-trace", args.passthrough[0]);
+}
+
+test "parse args captures --raw as an om flag, not passthrough" {
+    // --raw is om's own display flag; it must NOT be forwarded to nixos-rebuild
+    // (which would reject it as an unknown flag).
+    const gpa = std.testing.allocator;
+    const argv = [_][:0]const u8{ "om", "flake", "apply", "--raw", "--show-trace" };
+    const args = try parseArgs(gpa, &argv);
+    defer gpa.free(args.rest);
+    defer gpa.free(args.passthrough);
+    try std.testing.expect(args.raw);
+    // --show-trace still passes through; --raw does not.
     try std.testing.expectEqual(@as(usize, 1), args.passthrough.len);
     try std.testing.expectEqualStrings("--show-trace", args.passthrough[0]);
 }

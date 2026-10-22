@@ -475,7 +475,8 @@ fn useFlakeFlag(gpa: std.mem.Allocator, io: std.Io, machine: *const types.Machin
 fn nixosRebuildRun(io: std.Io, machine: *const types.Machine, gpa: std.mem.Allocator, verb: []const u8, flake: bool, flake_attr: ?[]const u8, extra_flags: []const []const u8) !u8 {
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
-    try argv.appendSlice(gpa, &.{ "sudo", "nixos-rebuild", verb });
+    // --sudo instead of a sudo prefix: see nixosRebuildRunStreamedTimed.
+    try argv.appendSlice(gpa, &.{ "nixos-rebuild", "--sudo", verb });
     if (flake) {
         const flake_ref = try flakeRef(gpa, machine, flake_attr);
         defer gpa.free(flake_ref);
@@ -683,7 +684,13 @@ fn nixosRebuildRunStreamedTimed(
 ) !u8 {
     var argv_list: std.ArrayList([]const u8) = .empty;
     defer argv_list.deinit(gpa);
-    try argv_list.appendSlice(gpa, &.{ "sudo", "nixos-rebuild", verb });
+    // Use nixos-rebuild's own --sudo instead of prefixing the whole command with
+    // sudo: nixos-rebuild then re-execs itself with sudo only for the privileged
+    // steps, keeping eval + build running as the invoking user. This is the
+    // canonical modern form and matches what a bare `nixos-rebuild switch --sudo`
+    // does, so the privilege boundary and the visible output are identical to
+    // running the raw command by hand.
+    try argv_list.appendSlice(gpa, &.{ "nixos-rebuild", "--sudo", verb });
     if (flake) {
         const ref = try flakeRef(gpa, machine, flake_attr);
         defer gpa.free(ref);
@@ -875,7 +882,7 @@ pub fn switchGeneration(io: std.Io, machine: *const types.Machine, gpa: std.mem.
 }
 
 pub fn rollback(io: std.Io, machine: *const types.Machine, gpa: std.mem.Allocator) !u8 {
-    return stream(io, machine, gpa, &.{ "sudo", "nixos-rebuild", "switch", "--rollback" });
+    return stream(io, machine, gpa, &.{ "nixos-rebuild", "--sudo", "switch", "--rollback" });
 }
 
 pub fn deleteGeneration(io: std.Io, machine: *const types.Machine, gpa: std.mem.Allocator, n: u32) !u8 {
