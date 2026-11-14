@@ -8,14 +8,19 @@
 #   programs.om.enable = true;
 #
 # For flake-based configs use the flake input instead — see flake.nix.
-{ config, pkgs, lib, ... }:
-let
+{
+  config,
+  pkgs,
+  lib,
+  ...
+}: let
   om-pkg = pkgs.stdenv.mkDerivation {
     pname = "om";
-    version = builtins.replaceStrings [ "\n" "\r" " " "\t" ] [ "" "" "" "" ]
+    version =
+      builtins.replaceStrings ["\n" "\r" " " "\t"] ["" "" "" ""]
       (builtins.readFile ./VERSION);
     src = ./.;
-    nativeBuildInputs = [ pkgs.zig_0_16 ];
+    nativeBuildInputs = [pkgs.zig_0_16];
     dontConfigure = true;
     buildPhase = ''
       export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
@@ -38,6 +43,6 @@ in {
     };
   };
   config = lib.mkIf cfg.enable {
-    environment.systemPackages = [ cfg.package ];
+    environment.systemPackages = [cfg.package];
   };
 }
