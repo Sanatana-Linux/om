@@ -993,11 +993,13 @@ pub fn channelRemove(io: std.Io, machine: *const types.Machine, gpa: std.mem.All
 // best-effort (|| true) so one failing repo doesn't abort the loop.
 pub fn syncSubmodules(io: std.Io, machine: *const types.Machine, gpa: std.mem.Allocator) !u8 {
     // Run a shell script that:
+    // 0. Initializes any submodule whose worktree is missing (see initSubmodulesScript).
     // 1. For each subdir of /etc/nixos/external with a .git dir: git pull, git add -A,
     //    git commit -m "om sync: auto-update", git push
     // 2. Then in the main repo: git pull, git add -A, git commit -m "om sync: auto-update", git push
     const script =
         \\cd /etc/nixos && \
+        \\(git submodule status 2>/dev/null | grep -q '^-' && git submodule update --init --recursive || true) && \
         \\for d in external/*/; do \
         \\  if [ -d "$d/.git" ]; then \
         \\    (cd "$d" && git pull || true && git add -A && git commit -m "om sync: auto-update" || true && git push || true); \
@@ -1495,6 +1497,12 @@ pub fn flakeUpdateAt(io: std.Io, machine: *const types.Machine, gpa: std.mem.All
     defer script.deinit(gpa);
     try script.appendSlice(gpa, "cd ");
     try script.appendSlice(gpa, quoted_dir);
+    // A checkout whose submodules were never initialized has empty directories
+    // under external/, and the flake references paths inside them (secrets, the
+    // WM/editor configs). Initializing only when `git submodule status` reports
+    // an uninitialized entry keeps the common case free of both the extra work
+    // and git's "Submodule path ... not initialized" complaints.
+    try script.appendSlice(gpa, " && (git submodule status 2>/dev/null | grep -q '^-' && git submodule update --init --recursive || true)");
     try script.appendSlice(gpa, " && nix flake update");
     if (input) |inp| {
         const quoted_input = try shellQuote(gpa, inp);
