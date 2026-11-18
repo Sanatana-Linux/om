@@ -14,9 +14,10 @@ const output = @import("output.zig");
 // searches by substring-matching against the in-memory index. Subsequent runs
 // load the cached index from disk instead of re-evaluating nixpkgs.
 //
-// Cache layout: ~/.cache/om/packages-<rev>.json
-// The <rev> is the nixpkgs flake revision, so the cache auto-invalidates when
-// nixpkgs updates.
+// Cache layout: ~/.cache/om/packages-<rev>.{json,-v2.bin}
+// The <rev> is the nixpkgs flake revision and the marker (~/.cache/om/rev) that
+// records it expires after INDEX_TTL_SECONDS, so the cache re-keys itself when
+// nixpkgs moves instead of pinning an old catalogue forever. See nixpkgsRev.
 
 // The in-memory index, once loaded. The index and ALL its strings are allocated
 // with std.heap.page_allocator and owned for the process lifetime (a one-shot CLI,
@@ -25,10 +26,56 @@ const output = @import("output.zig");
 var index_cache: ?[]types.NixPackage = null;
 const index_alloc = std.heap.page_allocator;
 
-// The nixpkgs revision used to key the cache. Reads a marker file first
-// (~/.cache/om/rev) — written when the index is built — so the load path never
-// invokes nix (nix flake metadata costs ~2s per call). Only when the marker is
-// absent do we fall back to querying nix to derive the rev (e.g. first build).
+// How long a recorded nixpkgs revision is trusted before it is re-checked.
+// Re-checking is one `nix flake metadata` call (~2s) and only rebuilds the index
+// when the registry's nixpkgs actually moved — but without it a `nix flake
+// update` or a registry bump leaves om serving a stale catalogue forever: new
+// package sets (python313Packages -> python314Packages) missing, removed ones
+// still listed, and every attr from them uninstallable.
+const INDEX_TTL_SECONDS: i64 = 24 * 60 * 60;
+
+// Seconds since the marker file was last written, or null when it is absent.
+fn markerAgeSeconds(io: std.Io, path: []const u8) ?i64 {
+    const stat = std.Io.Dir.statFile(.cwd(), io, path, .{}) catch return null;
+    const now = std.Io.Timestamp.now(io, .real);
+    const age_ns = now.nanoseconds - stat.mtime.nanoseconds;
+    if (age_ns <= 0) return 0; // clock skew — treat as just written
+    return @intCast(@divFloor(age_ns, std.time.ns_per_s));
+}
+
+fn writeRevMarker(io: std.Io, path: []const u8, rev: []const u8) void {
+    const file = std.Io.Dir.createFile(.cwd(), io, path, .{}) catch return;
+    defer file.close(io);
+    file.writePositionalAll(io, rev, 0) catch {};
+}
+
+// Ask nix which nixpkgs the registry resolves to right now. Allocates with
+// `gpa`; the caller frees. null on any failure (offline, nix missing, bad JSON).
+fn resolveNixpkgsRev(gpa: std.mem.Allocator, io: std.Io) ?[]const u8 {
+    const result = std.process.run(gpa, io, .{
+        .argv = &.{ "nix", "flake", "metadata", "nixpkgs", "--json" },
+    }) catch return null;
+    defer gpa.free(result.stderr);
+    defer gpa.free(result.stdout);
+    switch (result.term) {
+        .exited => |code| if (code != 0) return null,
+        else => return null,
+    }
+    // "locked": { "rev":"...", ... } — nix emits no space after the colon.
+    const needle = "\"rev\":\"";
+    const start = (std.mem.indexOf(u8, result.stdout, needle) orelse return null) + needle.len;
+    const end = std.mem.indexOfScalarPos(u8, result.stdout, start, '"') orelse return null;
+    const rev = result.stdout[start..end];
+    if (rev.len == 0) return null;
+    return gpa.dupe(u8, rev) catch null;
+}
+
+// The nixpkgs revision used to key the cache. The marker file (~/.cache/om/rev)
+// holds the revision; its mtime is the expiry clock. While it is younger than
+// INDEX_TTL_SECONDS the load path never invokes nix. Once it has expired we
+// resolve the registry's current rev and, only when it differs, hand back the new
+// rev so the cache misses and the index is rebuilt. When nix can't be reached we
+// keep serving the cached rev rather than failing the search.
 fn nixpkgsRev(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map) []const u8 {
     const home = environ.get("HOME") orelse return gpa.dupe(u8, "unknown") catch "unknown";
     const dir = std.fmt.allocPrint(gpa, "{s}/.cache/om", .{home}) catch return gpa.dupe(u8, "unknown") catch "unknown";
@@ -37,38 +84,37 @@ fn nixpkgsRev(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.En
     const rev_path = std.fmt.allocPrint(gpa, "{s}/rev", .{dir}) catch return gpa.dupe(u8, "unknown") catch "unknown";
     defer gpa.free(rev_path);
 
-    // Fast path: read the recorded rev marker (no nix invocation).
+    // Recorded rev, if any. Ownership passes to the caller on the paths that
+    // return it; only the "nixpkgs moved" path frees it.
+    var recorded: ?[]const u8 = null;
     if (std.Io.Dir.readFileAlloc(.cwd(), io, rev_path, gpa, .unlimited) catch null) |content| {
         defer gpa.free(content);
         const rev = std.mem.trim(u8, content, " \t\r\n");
-        if (rev.len > 0) return gpa.dupe(u8, rev) catch gpa.dupe(u8, "unknown") catch "unknown";
+        if (rev.len > 0) recorded = gpa.dupe(u8, rev) catch null;
     }
 
-    // Slow path (first build only): derive the rev from nix.
-    const result = std.process.run(gpa, io, .{
-        .argv = &.{ "nix", "flake", "metadata", "nixpkgs", "--json" },
-    }) catch return gpa.dupe(u8, "unknown") catch "unknown";
-    defer gpa.free(result.stderr);
-    defer gpa.free(result.stdout);
-    switch (result.term) {
-        .exited => |code| if (code != 0) return gpa.dupe(u8, "unknown") catch "unknown",
-        else => return gpa.dupe(u8, "unknown") catch "unknown",
+    if (recorded) |rev| {
+        if (markerAgeSeconds(io, rev_path)) |age| {
+            if (age < INDEX_TTL_SECONDS) return rev;
+        }
     }
-    // "locked": { "rev":"...", ... } — nix emits no space after the colon.
-    const needle = "\"rev\":\"";
-    const start = (std.mem.indexOf(u8, result.stdout, needle) orelse
-        return gpa.dupe(u8, "unknown") catch "unknown") + needle.len;
-    const end = std.mem.indexOfScalarPos(u8, result.stdout, start, '"') orelse
-        return gpa.dupe(u8, "unknown") catch "unknown";
-    const rev = result.stdout[start..end];
-    if (rev.len == 0) return gpa.dupe(u8, "unknown") catch "unknown";
-    const owned = gpa.dupe(u8, rev) catch gpa.dupe(u8, "unknown") catch "unknown";
-    // Record it for next time.
-    if (std.Io.Dir.createFile(.cwd(), io, rev_path, .{})) |f| {
-        defer f.close(io);
-        f.writePositionalAll(io, owned, 0) catch {};
-    } else |_| {}
-    return owned;
+
+    // Expired (or no marker): confirm the registry's current rev. Ownership of
+    // `recorded` passes to the caller on every path that returns it.
+    const current = resolveNixpkgsRev(gpa, io) orelse
+        return recorded orelse (gpa.dupe(u8, "unknown") catch "unknown");
+    defer gpa.free(current);
+
+    if (recorded) |rev| {
+        if (std.mem.eql(u8, rev, current)) {
+            // Same nixpkgs — restart the TTL without rebuilding anything.
+            writeRevMarker(io, rev_path, rev);
+            return rev;
+        }
+        gpa.free(rev); // nixpkgs moved: drop the stale rev, its cache is obsolete
+    }
+    writeRevMarker(io, rev_path, current);
+    return gpa.dupe(u8, current) catch gpa.dupe(u8, "unknown") catch "unknown";
 }
 
 // Cache file paths for the given revision (caller frees).
@@ -81,11 +127,14 @@ fn jsonCachePath(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process
 }
 
 fn binCachePath(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, rev: []const u8) []const u8 {
+    // v2: attr holds the full attribute path (haskellPackages.aeson), not just
+    // the leaf. A v1 file would hand back unusable attrs, so the version lives
+    // in the filename and old caches are simply ignored.
     const home = environ.get("HOME") orelse return gpa.dupe(u8, "") catch "";
     const dir = std.fmt.allocPrint(gpa, "{s}/.cache/om", .{home}) catch return gpa.dupe(u8, "") catch "";
     _ = std.process.run(gpa, io, .{ .argv = &.{ "mkdir", "-p", dir } }) catch {};
     defer gpa.free(dir);
-    return std.fmt.allocPrint(gpa, "{s}/packages-{s}.bin", .{ dir, rev }) catch gpa.dupe(u8, "") catch "";
+    return std.fmt.allocPrint(gpa, "{s}/packages-{s}-v2.bin", .{ dir, rev }) catch gpa.dupe(u8, "") catch "";
 }
 
 // Load the full package index from cache, or build it fresh if the cache is
@@ -117,6 +166,9 @@ fn loadOrBuildIndex(gpa: std.mem.Allocator, io: std.Io, environ: *const std.proc
             defer gpa.free(content);
             if (parseSearchJson(index_alloc, content, false) catch null) |pkgs| {
                 index_cache = pkgs;
+                // Rebuild the bin cache while we're here: a pre-v2 bin file (or a
+                // missing one) otherwise makes every run pay this JSON parse.
+                if (bpath.len > 0) saveBinIndex(io, bpath, pkgs);
                 return pkgs;
             }
         }
@@ -226,6 +278,9 @@ fn loadBinIndex(io: std.Io, path: []const u8) ![]types.NixPackage {
 // Substring-filter the in-memory index for a query. Matches attr, pname, and
 // description. Case-insensitive. The returned slice is allocated with `allocator`
 // (strings are borrowed from the long-lived index, so only the slice is freed).
+// Results are then ordered by relevance: an exact attr or pname beats a set
+// member, and a set member beats a description-only hit — otherwise searching
+// "requests" would bury the package under 40 python3xxPackages look-alikes.
 fn filterIndex(allocator: std.mem.Allocator, index: []types.NixPackage, query: []const u8) ![]types.NixPackage {
     var out: std.ArrayList(types.NixPackage) = .empty;
     for (index) |pkg| {
@@ -233,7 +288,33 @@ fn filterIndex(allocator: std.mem.Allocator, index: []types.NixPackage, query: [
             try out.append(allocator, pkg);
         }
     }
+    std.sort.block(types.NixPackage, out.items, query, rankLessThan);
     return out.toOwnedSlice(allocator);
+}
+
+// 0: attr is exactly the query      (`om install python313Packages.requests`)
+// 1: a top-level leaf is exactly it (`om install ripgrep`)
+// 2: a set member's leaf is exactly it
+// 3: any other top-level hit
+// 4: any other set-member hit
+// The leaf is used rather than pname: python packages report pname
+// "python3.13-requests", which never equals the query a user types.
+fn matchRank(pkg: types.NixPackage, query: []const u8) u8 {
+    if (std.ascii.eqlIgnoreCase(pkg.attr, query)) return 0;
+    const top_level = types.attrSet(pkg.attr).len == 0;
+    if (std.ascii.eqlIgnoreCase(types.attrLeaf(pkg.attr), query)) return if (top_level) 1 else 2;
+    return if (top_level) 3 else 4;
+}
+
+fn rankLessThan(query: []const u8, a: types.NixPackage, b: types.NixPackage) bool {
+    const ra = matchRank(a, query);
+    const rb = matchRank(b, query);
+    if (ra != rb) return ra < rb;
+    // Within a rank, the shorter attr is the closer match: for "requests",
+    // python313Packages.requests should lead its rank, not a tests.* fixture
+    // that happens to share the pname.
+    if (a.attr.len != b.attr.len) return a.attr.len < b.attr.len;
+    return std.mem.lessThan(u8, a.attr, b.attr);
 }
 
 fn matchesQuery(pkg: types.NixPackage, query: []const u8) bool {
@@ -388,8 +469,33 @@ fn searchPackagesUnfree(gpa: std.mem.Allocator, io: std.Io, environ: *const std.
     return parseSearchJson(gpa, result.stdout, true);
 }
 
+// nix search keys are "legacyPackages.<system>.<attrpath>" (or
+// "packages.<system>.<attrpath>" for a plain flake). Return the attrpath, which
+// is the identifier nix itself accepts after `nixpkgs#` and the one a config
+// writes as `pkgs.<attrpath>`. A key without a recognised prefix is returned
+// unchanged.
+fn attrFromSearchKey(key: []const u8) []const u8 {
+    const prefixes = [_][]const u8{ "legacyPackages.", "packages." };
+    for (prefixes) |pre| {
+        if (!std.mem.startsWith(u8, key, pre)) continue;
+        const rest = key[pre.len..];
+        const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return key;
+        return rest[dot + 1 ..];
+    }
+    return key;
+}
+
+test "attrFromSearchKey drops the flake and system prefix only" {
+    try std.testing.expectEqualStrings("firefox", attrFromSearchKey("legacyPackages.x86_64-linux.firefox"));
+    try std.testing.expectEqualStrings("haskellPackages.aeson", attrFromSearchKey("legacyPackages.x86_64-linux.haskellPackages.aeson"));
+    try std.testing.expectEqualStrings("python312Packages.requests", attrFromSearchKey("legacyPackages.aarch64-darwin.python312Packages.requests"));
+    try std.testing.expectEqualStrings("pkgs.foo", attrFromSearchKey("packages.x86_64-linux.pkgs.foo"));
+    try std.testing.expectEqualStrings("weird", attrFromSearchKey("weird"));
+}
+
 fn parseSearchJson(gpa: std.mem.Allocator, json_str: []const u8, unfree: bool) ![]types.NixPackage {
     const parsed = std.json.parseFromSlice(std.json.Value, gpa, json_str, .{}) catch return error.SearchFailed;
+
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.SearchFailed;
@@ -401,9 +507,14 @@ fn parseSearchJson(gpa: std.mem.Allocator, json_str: []const u8, unfree: bool) !
         const val = entry.value_ptr.*;
         if (val != .object) continue;
 
-        // Key format: "legacyPackages.x86_64-linux.firefox"
-        const last_dot = std.mem.lastIndexOfScalar(u8, key, '.') orelse continue;
-        const attr = key[last_dot + 1 ..];
+        // Key format: "legacyPackages.x86_64-linux.haskellPackages.aeson".
+        // Drop only the flake prefix and the system segment: the rest of the
+        // attribute path IS the package's identity. Collapsing it to the last
+        // segment turns haskellPackages.aeson into "aeson" and
+        // python312Packages.requests into "requests" — names that neither install
+        // (`nixpkgs#requests` does not exist) nor belong in a config
+        // (`pkgs.requests`), and that collide across sets.
+        const attr = attrFromSearchKey(key);
 
         const pname = if (val.object.get("pname")) |v|
             if (v == .string) v.string else attr

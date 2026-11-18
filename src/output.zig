@@ -1254,6 +1254,17 @@ pub fn didYouMean(query: []const u8, suggestion: []const u8) void {
     p("{s}{s}'{s}' not found{s}  —  did you mean {s}{s}{s}?\n", .{ hdr(), c(DIM), query, c(RESET), c(PINK), suggestion, c(RESET) });
 }
 
+// A bare name that exists in several attribute sets — "requests" is both
+// kodiPackages.requests and python313Packages.requests — points at different
+// packages. List them instead of guessing which one was meant.
+pub fn ambiguousPackage(query: []const u8, candidates: []const types.NixPackage) void {
+    p("{s}'{s}' is in more than one attribute set{s}\n\n", .{ hdr(), query, c(RESET) });
+    for (candidates) |cand| p("   {s}{s}{s}   {s}{s}{s}\n", .{ c(PINK), cand.attr, c(RESET), c(DIM), cand.version, c(RESET) });
+    if (candidates.len > 0) {
+        p("\n   {s}pick one with its full attr:  om install {s}{s}\n", .{ c(DIM), candidates[0].attr, c(RESET) });
+    }
+}
+
 pub fn installStart(pkg: []const u8, path: types.InstallPath) void {
     const path_str = switch (path) {
         .profile => "profile",
@@ -1284,8 +1295,10 @@ pub fn mood(machine: []const u8, state: []const u8, gen: u32, age: []const u8, s
     }
 }
 
+// `pkg` is a full attribute path (haskellPackages.aeson), so the printed
+// systemPackages entry is the exact expression to paste into the config.
 pub fn installEditorPrompt(pkg: []const u8, config_path: []const u8, line: u32, editor: []const u8) void {
-    p("{s}opening {s}  add {s}{s}{s} to systemPackages\n", .{ hdr(), config_path, c(PINK), pkg, c(RESET) });
+    p("{s}opening {s}  add {s}pkgs.{s}{s} to systemPackages\n", .{ hdr(), config_path, c(PINK), pkg, c(RESET) });
     const cmd = std.fmt.allocPrint(std.heap.page_allocator, "{s} {s} +{d}", .{ editor, config_path, line }) catch editor;
     printSubstep("{s}", .{cmd});
     p("\n   {s}save and close when done{s}\n\n", .{ c(DIM), c(RESET) });
@@ -1296,7 +1309,7 @@ pub fn installSelectPrompt(pkg: []const u8, pkg_version: []const u8) void {
     p("   [i] profile install    {s}instant  no rebuild{s}\n", .{ c(DIM), c(RESET) });
     p("   [s] system install     {s}opens editor  requires apply{s}\n", .{ c(DIM), c(RESET) });
     p("   [t] try now            {s}exits when done{s}\n", .{ c(DIM), c(RESET) });
-    p("   [c] copy               {s}copy name to clipboard{s}\n\n", .{ c(DIM), c(RESET) });
+    p("   [c] copy               {s}copy attr to clipboard{s}\n\n", .{ c(DIM), c(RESET) });
     p("   > ", .{});
     flush();
 }
@@ -1402,7 +1415,7 @@ pub fn version() void {
 // --- Search (text output before TUI) ---
 
 pub fn searchResult(pkg: types.NixPackage) void {
-    p("   {s}{s}{s}   {s}{s}{s}   {s}\n", .{ c(PINK), pkg.pname, c(RESET), c(DIM), pkg.version, c(RESET), pkg.description });
+    p("   {s}{s}{s}   {s}{s}{s}   {s}\n", .{ c(PINK), pkg.attr, c(RESET), c(DIM), pkg.version, c(RESET), pkg.description });
 }
 
 pub fn searchHeader(query: []const u8, count: usize) void {
@@ -1653,6 +1666,7 @@ pub fn pinningRegistry() void {
 pub fn searchIndexBuilding() void {
     p("{s}building package index (first search can take a moment)...\n", .{hdr()});
     p("   {s}this evaluates the full nixpkgs tree and can use several GB of RAM{s}\n", .{c(DIM), c(RESET)});
+    p("   {s}runs on the first search, and again after nixpkgs moves to a new revision{s}\n", .{c(DIM), c(RESET)});
     flush();
 }
 
@@ -1668,11 +1682,11 @@ pub fn searchPlainNoResults() void {
     p("   no results\n", .{});
 }
 
-pub fn searchPlainPackage(pname: []const u8, pkg_version: []const u8, description: []const u8, unfree: bool) void {
+pub fn searchPlainPackage(name: []const u8, pkg_version: []const u8, description: []const u8, unfree: bool) void {
     if (unfree) {
-        p("   {s}   {s}{s}{s}   {s}unfree{s}   {s}\n", .{ pname, c(CYAN), pkg_version, c(RESET), c(YELLOW), c(RESET), description });
+        p("   {s}   {s}{s}{s}   {s}unfree{s}   {s}\n", .{ name, c(CYAN), pkg_version, c(RESET), c(YELLOW), c(RESET), description });
     } else {
-        p("   {s}   {s}{s}{s}   {s}\n", .{ pname, c(CYAN), pkg_version, c(RESET), description });
+        p("   {s}   {s}{s}{s}   {s}\n", .{ name, c(CYAN), pkg_version, c(RESET), description });
     }
 }
 

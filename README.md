@@ -239,16 +239,18 @@ om check status --all
 ```
 :: search nixpkgs  ripgrep                          12 results
 
-   > ripgrep        14.1.1   free    fast line-oriented search
-     ripgrep-all    0.9.6    free    search across file formats
-     ugrep          6.0.0    free    grep compatible ripgrep alt
+   > ripgrep        15.2.0   search the file system with regex
+     vgrep          2.8.0    user-friendly pager for grep/git-grep/ripgrep
+     aeson (haskellPackages) 2.2.4.1  fast JSON parsing and encoding
 
-   ripgrep  14.1.1  free
+   ripgrep  15.2.0
    recursively search directories for a regex pattern
-   attr   pkgs.ripgrep
+   attr  ripgrep
 
    enter install  tab info  [up/down] nav  esc cancel
 ```
+
+Packages that live in an attribute set are shown with that set beside the name — `haskellPackages`, `python313Packages`, `vimPlugins`, and so on — and the `attr` line carries the full attribute path. That path is the exact string you need: `pkgs.<attr>` in a config, `nixpkgs#<attr>` for `nix profile add` or `nix shell`. `[c]` in the install prompt copies it. Piped output (`om pkg search foo | grep …`) prints the full path as well.
 
 ---
 

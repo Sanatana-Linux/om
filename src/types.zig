@@ -10,6 +10,23 @@ pub const NixPackage = struct {
     unfree: bool = false,
 };
 
+// The leaf of an attribute path — the identifier written after `pkgs.` within
+// its set (`requests` for python313Packages.requests). This, not `pname`, is what
+// the user types: python packages report pname "python3.13-requests".
+pub fn attrLeaf(attr: []const u8) []const u8 {
+    const dot = std.mem.lastIndexOfScalar(u8, attr, '.') orelse return attr;
+    return attr[dot + 1 ..];
+}
+
+// The attribute set a package lives in — "haskellPackages" for
+// "haskellPackages.aeson", "" for a top-level attribute. This is the prefix that
+// must be written alongside the name in a config (`pkgs.python313Packages.requests`);
+// dropping it makes the attr unusable.
+pub fn attrSet(attr: []const u8) []const u8 {
+    const dot = std.mem.lastIndexOfScalar(u8, attr, '.') orelse return "";
+    return attr[0..dot];
+}
+
 pub const Machine = struct {
     name: []const u8 = "local",
     config_path: []const u8 = "/etc/nixos",
@@ -97,4 +114,15 @@ test "types are defined" {
         .description = "A browser",
     };
     try std.testing.expectEqualStrings("firefox", p.attr);
+}
+
+test "attrSet and attrLeaf split an attribute path" {
+    try std.testing.expectEqualStrings("", attrSet("firefox"));
+    try std.testing.expectEqualStrings("firefox", attrLeaf("firefox"));
+    try std.testing.expectEqualStrings("haskellPackages", attrSet("haskellPackages.aeson"));
+    try std.testing.expectEqualStrings("aeson", attrLeaf("haskellPackages.aeson"));
+    try std.testing.expectEqualStrings("python313Packages", attrSet("python313Packages.requests"));
+    try std.testing.expectEqualStrings("requests", attrLeaf("python313Packages.requests"));
+    // An alias at the top level stays at the top level.
+    try std.testing.expectEqualStrings("python3", attrLeaf("python3"));
 }

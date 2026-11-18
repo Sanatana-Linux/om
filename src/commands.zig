@@ -1202,7 +1202,7 @@ pub fn install(ctx: Ctx) !void {
     if (pkgs.len == 0) {
         // No matches — likely a typo. Suggest the closest real package and offer it.
         if (closestPackage(ctx, pkg_name)) |sugg| {
-            output.didYouMean(pkg_name, sugg.pname);
+            output.didYouMean(pkg_name, sugg.attr);
             if (output.confirm("")) try selectAndInstall(ctx, sugg);
             return;
         }
@@ -1211,16 +1211,34 @@ pub fn install(ctx: Ctx) !void {
         return error.PackageNotFound;
     }
 
-    // Prefer an exact name match over the first search result — `install ripgrep`
-    // must pick "ripgrep", not the alphabetically-first match like "repgrep".
-    var found = pkgs[0];
+    // Prefer an exact match over the first search result — `install ripgrep` must
+    // pick the top-level "ripgrep", not a haskellPackages or gnomeExtensions
+    // namesake. An exact attr wins outright (`install python313Packages.requests`),
+    // then a top-level leaf, then a leaf that only one set provides.
+    var exact_attr: ?types.NixPackage = null;
+    var top_level: ?types.NixPackage = null;
+    var leaf_matches: [16]types.NixPackage = undefined;
+    var n_leaf: usize = 0;
     for (pkgs) |p| {
-        if (std.mem.eql(u8, p.pname, pkg_name)) {
-            found = p;
-            break;
+        if (exact_attr == null and std.mem.eql(u8, p.attr, pkg_name)) exact_attr = p;
+        if (std.mem.eql(u8, types.attrLeaf(p.attr), pkg_name)) {
+            if (top_level == null and types.attrSet(p.attr).len == 0) top_level = p;
+            if (n_leaf < leaf_matches.len) {
+                leaf_matches[n_leaf] = p;
+                n_leaf += 1;
+            }
         }
     }
-    try selectAndInstall(ctx, found);
+    if (exact_attr) |p| return selectAndInstall(ctx, p);
+    if (top_level) |p| return selectAndInstall(ctx, p);
+    // A bare leaf shared by several sets ("requests" is kodiPackages.requests and
+    // python313Packages.requests) names different packages — ask for the attr
+    // rather than installing whichever one sorted first.
+    if (n_leaf > 1) {
+        output.ambiguousPackage(pkg_name, leaf_matches[0..n_leaf]);
+        return;
+    }
+    try selectAndInstall(ctx, if (n_leaf == 1) leaf_matches[0] else pkgs[0]);
 }
 
 // Find the real package whose name is closest to a not-found query (typo help).
@@ -1237,7 +1255,7 @@ fn closestPackage(ctx: Ctx, query: []const u8) ?types.NixPackage {
     var best: ?types.NixPackage = null;
     var best_dist: usize = std.math.maxInt(usize);
     for (candidates) |p| {
-        const d = editDistance(query, p.pname);
+        const d = editDistance(query, types.attrLeaf(p.attr));
         if (d > 0 and d < best_dist) {
             best_dist = d;
             best = p;
@@ -1287,7 +1305,7 @@ fn selectAndInstall(ctx: Ctx, npkg: types.NixPackage) !void {
     // Choice loop: after a non-destructive action (e.g. copy) return to the
     // prompt; only install/try/empty break out.
     while (true) {
-        output.installSelectPrompt(npkg.pname, npkg.version);
+        output.installSelectPrompt(npkg.attr, npkg.version);
 
         var choice_buf: [8]u8 = undefined;
         var choice_len: usize = 0;
@@ -1309,11 +1327,13 @@ fn selectAndInstall(ctx: Ctx, npkg: types.NixPackage) !void {
             try tryPkg(ctx, npkg);
             return;
         } else if (choice[0] == 'c' or choice[0] == 'C') {
-            // Copy the package name to the clipboard, then loop back to the
-            // prompt so the user can still install/try it. The widget's raw
-            // mode is already off here, so a bare letter key is free to act.
-            if (exec.copyToClipboard(ctx.gpa, ctx.io, npkg.pname)) {
-                output.installCopied(npkg.pname);
+            // Copy the full attribute path to the clipboard, then loop back to
+            // the prompt so the user can still install/try it. The attr — not the
+            // bare pname — is what goes into a config (`pkgs.python313Packages.requests`).
+            // The widget's raw mode is already off here, so a bare letter key is
+            // free to act.
+            if (exec.copyToClipboard(ctx.gpa, ctx.io, npkg.attr)) {
+                output.installCopied(npkg.attr);
             } else {
                 output.installNoClipboard();
             }
@@ -1324,7 +1344,7 @@ fn selectAndInstall(ctx: Ctx, npkg: types.NixPackage) !void {
 }
 
 fn profileInstallPkg(ctx: Ctx, npkg: types.NixPackage) !void {
-    output.installStart(npkg.pname, .profile);
+    output.installStart(npkg.attr, .profile);
     if (npkg.unfree) {
         output.printSubstep("NIXPKGS_ALLOW_UNFREE=1 nix profile add --impure nixpkgs#{s}", .{npkg.attr});
         output.printTeach(try std.fmt.allocPrint(ctx.gpa, "NIXPKGS_ALLOW_UNFREE=1 nix profile add --impure nixpkgs#{s}", .{npkg.attr}));
@@ -1334,14 +1354,14 @@ fn profileInstallPkg(ctx: Ctx, npkg: types.NixPackage) !void {
     }
     const code = try exec.profileInstall(ctx.io, &ctx.machine, ctx.gpa, ctx.environ, npkg.attr, npkg.unfree);
     if (code != 0) return error.ProcessFailed;
-    output.installDone(npkg.pname);
+    output.installDone(npkg.attr);
 }
 
 fn systemInstallPkg(ctx: Ctx, npkg: types.NixPackage) !void {
     const config_path = try std.fmt.allocPrint(ctx.gpa, "{s}/configuration.nix", .{ctx.machine.config_path});
     defer ctx.gpa.free(config_path);
     const line = api.findSystemPackagesLine(ctx.io, config_path) orelse 1;
-    output.installEditorPrompt(npkg.pname, config_path, line, ctx.cfg.editor);
+    output.installEditorPrompt(npkg.attr, config_path, line, ctx.cfg.editor);
     _ = try exec.openEditor(ctx.io, ctx.gpa, ctx.cfg.editor, config_path, line);
     if (ctx.cfg.confirm) {
         if (output.confirm("apply now? ")) {
@@ -1351,7 +1371,7 @@ fn systemInstallPkg(ctx: Ctx, npkg: types.NixPackage) !void {
 }
 
 fn tryPkg(ctx: Ctx, npkg: types.NixPackage) !void {
-    output.tryStart(npkg.pname);
+    output.tryStart(npkg.attr);
     output.printSubstep("nix shell nixpkgs#{s}", .{npkg.attr});
     output.tryExitHint();
     _ = try exec.nixShellPs1(ctx.io, &ctx.machine, ctx.gpa, npkg.attr, ctx.environ);

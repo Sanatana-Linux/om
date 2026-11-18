@@ -454,7 +454,9 @@ fn runPlain(gpa: std.mem.Allocator, io: std.Io, query: []const u8, mode: Mode, e
     switch (mode) {
         // unfree=false: per-result meta.unfree would need an eval per package (too
         // slow for the list); the TUI detail pane is the place to surface it.
-        .packages => for (packages) |pkg| output.searchPlainPackage(pkg.pname, pkg.version, pkg.description, false),
+        // The full attr is printed rather than the bare pname: piped output is
+        // what gets pasted into a config or a `nixpkgs#...` installable.
+        .packages => for (packages) |pkg| output.searchPlainPackage(pkg.attr, pkg.version, pkg.description, false),
         .options => for (opts) |opt| output.searchPlainOption(opt.name, opt.type_str),
     }
     // NUR packages live in a separate flake and never appear in nixpkgs results —
@@ -515,12 +517,29 @@ fn renderWidget(query: []const u8, packages: []types.NixPackage, opts: []api.Nix
                     const marker = if (selected) PKN ++ "> " ++ RST else "  ";
                     const name_pre = if (selected) PKN ++ BLD else "";
                     const name_suf = if (selected) RST else "";
-                    // Every field is clamped so the row never wraps.
-                    const name = clamp(pkg.pname, 22);
+                    // The leaf of the attr, not pname: pname for a python package
+                    // is "python3.13-requests", but the identifier is "requests".
+                    const name = clamp(types.attrLeaf(pkg.attr), 24);
+                    // The attribute set (haskellPackages, python313Packages, ...)
+                    // is part of the package's identity — without it the name in
+                    // this list is not something you can put in a config. Shown
+                    // dim and right after the name, where it fits.
+                    const set = types.attrSet(pkg.attr);
+                    const set_disp = clamp(set, 18);
+                    const set_cols: usize = if (set.len > 0) set_disp.len + 3 else 0;
                     const ver = clamp(pkg.version, 12);
-                    const desc = clamp(pkg.description, WIDGET_WIDTH -| 46);
-                    output.p("   {s}{s}{s}{s}   {s}{s}{s}   {s}\n", .{ marker, name_pre, name, name_suf, CYN, ver, RST, desc });
+                    // Name and set are as wide as their content, so the
+                    // description keeps the leftover columns instead of the fixed
+                    // name field swallowing them. The version column stays a
+                    // constant width so versions line up down the list.
+                    const VER_COLS: usize = 10;
+                    const used: usize = 3 + 2 + name.len + set_cols + 3 + VER_COLS + 3;
+                    const desc = clamp(pkg.description, WIDGET_WIDTH -| used);
+                    output.p("   {s}{s}{s}{s}", .{ marker, name_pre, name, name_suf });
+                    if (set.len > 0) output.p(" {s}({s}){s}", .{ DIM, set_disp, RST });
+                    output.p("   {s}{s:<10}{s}   {s}\n", .{ CYN, ver, RST, desc });
                 },
+
                 .options => {
                     const opt = opts[idx];
                     const marker = if (selected) PKN ++ "> " ++ RST else "  ";
@@ -553,9 +572,9 @@ fn renderWidget(query: []const u8, packages: []types.NixPackage, opts: []api.Nix
     const GUTTER = "   ";
     if (count > 0 and mode == .packages) {
         const pkg = packages[sel];
-        // Row 0: name + version.
+        // Row 0: leaf name + version (the set name is the last row's attr).
         output.raw(CLR);
-        output.p("{s}{s}{s}{s}{s}  {s}{s}{s}\n", .{ GUTTER, PKN, BLD, clamp(pkg.pname, 22), RST, CYN, clamp(pkg.version, 12), RST });
+        output.p("{s}{s}{s}{s}{s}  {s}{s}{s}\n", .{ GUTTER, PKN, BLD, clamp(types.attrLeaf(pkg.attr), 22), RST, CYN, clamp(pkg.version, 12), RST });
         var used: usize = 1;
         switch (detail) {
             .collapsed => {
