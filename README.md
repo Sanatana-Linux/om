@@ -128,7 +128,7 @@ Commands are organized into subcommand groups. Each group collects related funct
 
 | Subcommand        | Description                              |
 | ----------------- | ---------------------------------------- |
-| `clean`           | collect garbage and free store space     |
+| `clean`           | prune old generations, then collect      |
 | `fetch`           | fetch and hash a url                     |
 | `hash`            | compute nix hash                         |
 | `optimise`        | deduplicate store paths with hard links  |
@@ -172,7 +172,29 @@ Commands are organized into subcommand groups. Each group collects related funct
 | `boot`               | boot entries                             |
 | `help`               | this message                             |
 | `man [topic]`        | open the built-in manual pager           |
-| `sync`               | commit and push config submodules        |
+| `sync`               | commit and push the config tree          |
+
+### syncing — `om sync`
+
+`om sync` commits and pushes the whole configuration repository, submodules
+included, so config changes made on any machine end up on `origin`.
+
+It walks `<config>/external` recursively and syncs every git worktree it finds,
+deepest first, then the config root itself. For each repository it:
+
+1. fetches `origin` and moves to the branch origin points at — `main` when
+   there is one, otherwise `master` (local changes are carried along);
+2. commits the working tree as `om sync: auto-update`;
+3. merges `origin/<branch>` into it, without rebasing;
+4. pushes the result.
+
+The merge keeps both sides. Changes that do not conflict are taken from either
+side; where the same lines changed on both, the local side wins. No history is
+rewritten and nothing is dropped. A repository that cannot be synced — an
+unresolvable conflict such as a modify/delete, a failed fetch, a rejected push —
+is reported and skipped, and the remaining repositories still sync. `om sync`
+exits non-zero when a repository could not be synced, so a script can tell a
+clean run from a partial one.
 
 ---
 

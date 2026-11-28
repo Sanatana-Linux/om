@@ -282,11 +282,15 @@ pub fn clean(ctx: Ctx) !void {
     const all = ctx.all or std.mem.eql(u8, ctx.sub, "all");
     const total: u32 = @intCast(gens.len);
     const keep: u32 = if (all) 1 else ctx.cfg.generations;
-    if (total <= keep) {
+    // The system profile may already be at the keep limit while home-manager,
+    // per-user, or XDG profiles still hold generations, and dead paths can exist
+    // with no generations involved at all — so the hint is informational, never a
+    // reason to skip the collect.
+    if (total > keep) {
+        output.cleanStart(ctx.machine.name, keep, total);
+    } else {
         output.cleanNothing(ctx.machine.name, total);
-        return;
     }
-    output.cleanStart(ctx.machine.name, keep, total);
     if (ctx.cfg.confirm and !output.confirm("removing — cannot be undone")) return;
     const code = try exec.comprehensiveClean(ctx.io, &ctx.machine, ctx.gpa, all, ctx.cfg.generations);
     if (code != 0) return error.ProcessFailed;
@@ -295,9 +299,15 @@ pub fn clean(ctx: Ctx) !void {
 }
 
 pub fn syncCmd(ctx: Ctx) !void {
-    output.syncStart(ctx.machine.name);
-    const code = try exec.syncSubmodules(ctx.io, &ctx.machine, ctx.gpa);
-    if (code != 0) return error.ProcessFailed;
+    output.syncStart(ctx.machine.name, ctx.machine.config_path);
+    const code = try exec.syncSubmodules(ctx.io, &ctx.machine, ctx.gpa, ctx.machine.config_path);
+    if (code != 0) {
+        // The script reports which repository failed and why; this only says
+        // that the run did not finish clean.
+        errors.error_info.setMessage("some repositories could not be synced", .{});
+        errors.error_info.setSuggestion("resolve the conflicts above, then run om sync again", .{});
+        return error.ProcessFailed;
+    }
     output.syncDone();
 }
 
@@ -2063,7 +2073,7 @@ pub fn flake(ctx: Ctx) !void {
 // --- Store commands ---
 
 const store_help = [_][2][]const u8{
-    .{ "clean", "collect garbage and free store space" },
+    .{ "clean", "prune old generations, then collect garbage" },
     .{ "fetch", "fetch and hash a url" },
     .{ "hash", "compute nix hash" },
     .{ "optimise", "deduplicate store paths with hard links" },
@@ -2076,7 +2086,15 @@ const store_help = [_][2][]const u8{
 pub fn store(ctx: Ctx) !void {
     if (ctx.sub.len == 0 or std.mem.eql(u8, ctx.sub, "help")) return output.subcommandHelp("store", &store_help, null);
     if (std.mem.eql(u8, ctx.sub, "clean")) {
-        _ = try exec.storeGc(ctx.io, &ctx.machine, ctx.gpa);
+        // Same work as `om clean`: prune generations of every profile, then
+        // collect. A bare GC reclaims almost nothing while generations exist,
+        // which is exactly the garbage nix-janitor used to find afterwards.
+        const keep: u32 = if (ctx.all) 1 else ctx.cfg.generations;
+        output.storeCleanStart(ctx.machine.name, keep);
+        if (ctx.cfg.confirm and !output.confirm("removing — cannot be undone")) return;
+        const code = try exec.comprehensiveClean(ctx.io, &ctx.machine, ctx.gpa, ctx.all, keep);
+        if (code != 0) return error.ProcessFailed;
+        output.cleanDoneFreed(exec.getFreedBytes());
         return;
     }
     // Accept both spellings — optimise (en) and optimize (us).

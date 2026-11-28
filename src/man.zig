@@ -241,9 +241,11 @@ const MAN_PAGE = [_]Section{
             .{ .para = "run a health diagnostic. checks the nix daemon, config syntax, channels, and home manager." },
             .{ .cmd_block = "$ om doctor\n:: diagnosing  kyoshi\n\n   nix daemon      ok\n   config syntax   ok\n   channel         ok\n   home manager    standalone  gen 2\n\n:: all good" },
             .{ .para = "manage systemd services. `service logs <name> -f` follows the journal live. `stop` and `disable` prompt for confirmation when `confirm = true`. all service commands accept `--user` to target user-managed services." },
-            .{ .para = "inspect and maintain the nix store. `store info` shows total size, live paths, and reclaimable space. `store gc` runs garbage collection. `store path <attr>` evaluates a store path for a nixpkgs attribute." },
-            .{ .para = "remove old generations and run garbage collection. keeps the number of generations set by `generations` in your config (default: 5). `--all` removes all old generations regardless." },
+            .{ .para = "inspect and maintain the nix store. `store weight` shows total size, live paths, and reclaimable space. `store clean` prunes old generations of every profile — system, per-user, home-manager, and the XDG profile — then collects garbage, the same work as `om clean`. `store path <attr>` evaluates a store path for a nixpkgs attribute." },
+            .{ .para = "prune old generations of every profile and run garbage collection. keeps the number of generations set by `generations` in your config (default: 5) on each profile — system, per-user, home-manager, XDG. `--all` keeps only the current generation. a profile with nothing to prune does not skip the collect: dead store paths are reclaimed either way." },
             .{ .cmd_block = "$ om clean\n:: cleaning  kyoshi  keeping 5 of 14\n   continue? [Y/n]  y\n:: freed 4.2 GB" },
+            .{ .para = "commit and push the whole configuration tree: every git worktree under `external/`, deepest first, then the config root itself. each repository is moved to the branch origin points at — main, else master — its local changes are committed, origin is merged in, and the result is pushed. a conflict keeps the local side and still takes the rest of origin's changes; a repository that cannot be synced is reported and skipped." },
+            .{ .cmd_block = "$ om sync\n:: syncing config tree  kyoshi\n   /etc/nixos\n   -> external/nvim: synced (main)\n   -> config root: synced (main)\n   synced 8, skipped 0\n:: sync complete" },
         },
     },
     .{

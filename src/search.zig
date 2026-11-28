@@ -1,11 +1,19 @@
 // search.zig — inline TUI widget, no alternate screen
 // Raw terminal mode for interactive key handling (POSIX: linux + macos).
 //
-// The widget ALWAYS occupies exactly WIDGET_LINES physical rows. Every line it
-// draws is truncated to fit WIDGET_WIDTH columns so nothing ever wraps to a
-// second row — a wrapped line would break cursorUp(WIDGET_LINES), and each
-// re-render would drift the cursor further down, piling up garbage. All the
-// text is clamped here, never downstream.
+// The widget ALWAYS occupies exactly WIDGET_LINES physical rows, and WIDGET_LINES
+// is capped at one row less than the terminal height. Every line it draws is
+// truncated to fit WIDGET_WIDTH columns so nothing ever wraps to a second row —
+// a wrapped line would break cursorUp(WIDGET_LINES), and each re-render would
+// drift the cursor further down, piling up garbage. The spare bottom row exists
+// for the same reason: every line ends with a newline, and writing that newline
+// on the terminal's last row scrolls the screen, which would pull the frame's
+// top row out from under the redraw. All the text is clamped here, never
+// downstream.
+//
+// The wheel is captured with mouse reporting (see rawterm.mouseEnable) so it
+// scrolls the result list instead of the terminal viewport; the same goes for
+// Page Up/Page Down, which jump a page of results.
 //
 // Both dimensions are read from the terminal at startup (TIOCGWINSZ) so the
 // widget fills the screen: more result rows on a tall terminal, wider columns
@@ -30,6 +38,9 @@ const FIXED_LINES: usize = 5;
 const MIN_RESULT_ROWS: usize = 3;
 const MIN_DETAIL_LINES: usize = 4;
 
+// The 3-space gutter in front of every list, detail, and hint row.
+const GUTTER = "   ";
+
 // Set from the terminal size at startup (see detectSize). Mutable globals so
 // the render loop and cursor arithmetic all agree on one value.
 var WIDGET_LINES: usize = DEFAULT_LINES;
@@ -47,7 +58,10 @@ fn detectSize(io: std.Io) void {
         .arg = &ws,
     } }) catch return;
     if (result.device_io_control < 0) return;
-    if (ws.row > 0 and ws.row >= MIN_LINES) WIDGET_LINES = ws.row;
+    // One row is held back: every line ends with a newline, and writing that
+    // newline on the terminal's last row scrolls the screen — which would move
+    // the frame's top row out from under cursorUp(WIDGET_LINES) and drift.
+    if (ws.row > 0) WIDGET_LINES = @max(MIN_LINES, ws.row -| 1);
     if (ws.col > 0 and ws.col >= MIN_WIDTH) WIDGET_WIDTH = ws.col;
     // The result list occupies 3/4 of the widget height; the detail pane gets
     // the remaining rows. RESULT_ROWS is capped so the detail pane keeps at
@@ -125,11 +139,43 @@ fn emitBlanks(n: usize) void {
     }
 }
 
+// Claim WIDGET_LINES rows at the bottom of the terminal: print that many
+// newlines (scrolling only as far as needed to make room), then step back to
+// the top of the region. From there the widget has exactly WIDGET_LINES rows
+// below it and the bottom row free, so drawing the last line's newline can
+// never scroll the screen — the frame stays where cursorUp(WIDGET_LINES)
+// expects it, however many times it is redrawn.
+fn reserveWidgetRows() void {
+    var i: usize = 0;
+    while (i < WIDGET_LINES) : (i += 1) output.raw("\n");
+    output.cursorUp(WIDGET_LINES);
+}
+
+// Give the rows back: erase the widget and leave the cursor on the top row of
+// the (now blank) region, where the shell prompt continues.
+fn releaseWidgetRows() void {
+    output.cursorUp(WIDGET_LINES);
+    emitBlanks(WIDGET_LINES);
+    output.cursorUp(WIDGET_LINES);
+    output.flush();
+}
+
 // Debounce window: a keystroke defers the nix search until typing pauses this
 // long. nix search is synchronous and blocks the widget for ~1s, so the window
 // must be long enough that a normal between-keystroke pause doesn't trigger it —
 // it should only fire once you've actually stopped typing.
 const DEBOUNCE_MS: i64 = 500;
+
+// Rows moved per wheel notch. Terminals report one event per notch, not one
+// per row, so this is what makes the wheel feel like scrolling rather than
+// nudging.
+const WHEEL_ROWS: usize = 3;
+
+// How long a lone ESC waits for the rest of a sequence before it counts as the
+// Esc key. Terminals write a sequence in one go, so this only expires for a
+// real Esc press — a fragment that never completes is dropped rather than
+// typed into the query.
+const ESC_GRACE_MS: i32 = 30;
 
 // Milliseconds elapsed since `since` on the monotonic (awake) clock. std has no
 // milliTimestamp in 0.16; this mirrors the Io.Clock pattern used in apply().
@@ -187,9 +233,19 @@ pub fn run(
     var meta: ?api.PkgMeta = null;
     var meta_attr: []const u8 = "";
 
+    // Wheel events must reach the widget instead of scrolling the terminal's
+    // viewport out from under it.
+    output.flush();
+    rawterm.mouseEnable();
+    defer rawterm.mouseDisable();
+
     // Initial search
     _ = arena.reset(.free_all);
     packages = doSearch(arena.allocator(), io, query_buf[0..query_len], mode, &opts, environ);
+
+    // Claim the widget's rows at the bottom of the terminal before drawing, so
+    // the frame starts at a row with exactly WIDGET_LINES rows beneath it.
+    reserveWidgetRows();
 
     // Initial render (prints WIDGET_LINES lines)
     renderWidget(query_buf[0..query_len], packages, opts, selection, mode, false, .collapsed);
@@ -202,21 +258,81 @@ pub fn run(
     var chosen: ?types.NixPackage = null;
     var query_dirty = false;
     var query_changed_at = std.Io.Clock.awake.now(io);
+    var input = Input{};
     loop: while (true) {
-        // Block until a key arrives, unless a search is pending — then wake when
-        // the debounce window closes so we can fire it.
-        var timeout_ms: i32 = -1;
-        if (query_dirty) {
-            const remaining = DEBOUNCE_MS - elapsedMs(io, query_changed_at);
-            timeout_ms = if (remaining <= 0) 0 else @intCast(remaining);
+        var count = resultCount(packages, opts, mode);
+        var handled = false;
+        var searched = false;
+
+        // Drain everything already decoded before waiting again: a burst (fast
+        // typing, a wheel spin) then costs one redraw, not one poll per key.
+        while (input.next()) |key| {
+            handled = true;
+            switch (key) {
+                .escape => break :loop, // cancel (chosen stays null)
+                .enter => {
+                    if (mode == .packages and packages.len > selection) chosen = packages[selection];
+                    break :loop;
+                },
+                .tab => expanded = !expanded,
+                .text => |ch| {
+                    if (query_len < query_buf.len - 1) {
+                        query_buf[query_len] = ch;
+                        query_len += 1;
+                        query_dirty = true;
+                        query_changed_at = std.Io.Clock.awake.now(io);
+                        selection = 0;
+                    }
+                },
+                .backspace => if (query_len > 0) {
+                    query_len -= 1;
+                    query_dirty = true;
+                    query_changed_at = std.Io.Clock.awake.now(io);
+                    selection = 0;
+                },
+                .up => selection = move(selection, count, 1, false),
+                .down => selection = move(selection, count, 1, true),
+                .page_up => selection = move(selection, count, RESULT_ROWS, false),
+                .page_down => selection = move(selection, count, RESULT_ROWS, true),
+                .wheel_up => selection = move(selection, count, WHEEL_ROWS, false),
+                .wheel_down => selection = move(selection, count, WHEEL_ROWS, true),
+            }
         }
 
-        var pfd = [_]std.posix.pollfd{.{ .fd = STDIN_FD, .events = std.posix.POLL.IN, .revents = 0 }};
-        const ready = std.posix.poll(&pfd, timeout_ms) catch 0;
+        if (!handled) {
+            // Block until input arrives, a debounce expires, or a held-back Esc
+            // gives up waiting for the rest of its sequence.
+            var timeout_ms: i32 = -1;
+            const escaping = !input.isEmpty();
+            if (escaping) {
+                timeout_ms = ESC_GRACE_MS;
+            } else if (query_dirty) {
+                const remaining = DEBOUNCE_MS - elapsedMs(io, query_changed_at);
+                timeout_ms = if (remaining <= 0) 0 else @intCast(remaining);
+            }
 
-        if (ready == 0) {
-            // Poll timed out. If no search is pending, nothing changed — keep waiting.
-            if (!(query_dirty and elapsedMs(io, query_changed_at) >= DEBOUNCE_MS)) continue;
+            var pfd = [_]std.posix.pollfd{.{ .fd = STDIN_FD, .events = std.posix.POLL.IN, .revents = 0 }};
+            const ready = std.posix.poll(&pfd, timeout_ms) catch 0;
+
+            if (ready == 0) {
+                if (escaping) {
+                    // Nothing followed the ESC within the grace period: it was
+                    // the Esc key. forceEscape drops the fragment so it can
+                    // never reach the query.
+                    _ = input.forceEscape();
+                    break :loop;
+                }
+                // Poll timed out. If no search is pending, nothing changed.
+                if (!(query_dirty and elapsedMs(io, query_changed_at) >= DEBOUNCE_MS)) continue;
+                searched = true;
+            } else {
+                const n = input.readInto() catch break;
+                if (n == 0) break;
+                continue;
+            }
+        }
+
+        if (searched) {
             query_dirty = false;
             // Paint "searching..." over the stale results before the blocking nix
             // search, so the ~1s pause reads as progress, not a freeze.
@@ -231,52 +347,13 @@ pub fn run(
             // leave selection past the new end and renderWidget would index OOB.
             selection = 0;
             meta = null;
-            // fall through to the common render below
-        } else {
-            var buf: [4]u8 = undefined;
-            const n = std.posix.read(STDIN_FD, &buf) catch break;
-            if (n == 0) break;
-
-            // The query is a live text field, so every printable key types into it —
-            // single-letter actions would collide with package names (the 'i' in
-            // "ripgrep" must not trigger install). Only non-text keys act: Enter
-            // selects, Tab expands detail, arrows navigate, Esc cancels.
-            if (n >= 3 and buf[0] == 0x1b and buf[1] == '[') {
-                selection = applyCsiNav(buf[2], if (n >= 4) buf[3] else 0, selection, resultCount(packages, opts, mode));
-            } else switch (buf[0]) {
-                0x1b => break :loop, // Esc: cancel (chosen stays null)
-                '\t' => expanded = !expanded, // Tab: toggle package detail
-                '\r', '\n' => { // Enter: select the highlighted package
-                    if (mode == .packages and packages.len > selection) {
-                        chosen = packages[selection];
-                    }
-                    break :loop;
-                },
-                127, 8 => { // backspace
-                    if (query_len > 0) {
-                        query_len -= 1;
-                        query_dirty = true;
-                        query_changed_at = std.Io.Clock.awake.now(io);
-                        selection = 0;
-                    }
-                },
-                else => |ch| {
-                    if (ch >= 32 and ch < 127 and query_len < query_buf.len - 1) {
-                        query_buf[query_len] = ch;
-                        query_len += 1;
-                        query_dirty = true;
-                        query_changed_at = std.Io.Clock.awake.now(io);
-                        selection = 0;
-                    }
-                },
-            }
+            count = resultCount(packages, opts, mode);
         }
 
         // Common render after a search or a key. When expanded, resolve the detail
         // pane by fetching the selected package's meta on demand (blocking eval),
         // painting a "loading" frame first and caching by attr so re-visiting is
         // instant.
-        const count = resultCount(packages, opts, mode);
         const sel = if (count == 0) 0 else @min(selection, count - 1);
         var detail: Detail = .collapsed;
         if (expanded and mode == .packages and count > 0) {
@@ -296,14 +373,7 @@ pub fn run(
         output.flush();
     }
 
-    // Clear the widget area
-    output.cursorUp(WIDGET_LINES);
-    var i: usize = 0;
-    while (i < WIDGET_LINES) : (i += 1) {
-        output.raw(output.C_CLEAR_EOL ++ "\n");
-    }
-    output.cursorUp(WIDGET_LINES);
-    output.flush();
+    releaseWidgetRows();
 
     // The chosen package's strings live in the search arena, which deinits as this
     // function returns — dupe into the caller's allocator so it survives.
@@ -369,61 +439,268 @@ fn resultCount(packages: []types.NixPackage, opts: []api.NixOption, mode: Mode) 
     };
 }
 
-// Apply a CSI navigation key (arrows / page up / page down) to the current
-// selection index, clamped into the result set. Pure — no I/O — so the key
-// semantics are unit-testable without a tty. `csi_final` is the byte after
-// ESC [ (the final byte for arrows, the parameter for tilde-terminated keys)
-// and `csi_tail` is the byte after that ('~' for page keys, 0 when the read
-// only delivered 3 bytes).
-fn applyCsiNav(csi_final: u8, csi_tail: u8, selection: usize, count: usize) usize {
-    switch (csi_final) {
-        'A' => return if (selection > 0) selection - 1 else selection, // up
-        'B' => return if (selection + 1 < count) selection + 1 else selection, // down
-        // Page Up/Down arrive as ESC [ 5 ~ / ESC [ 6 ~ — jump a full page
-        // (RESULT_ROWS) so long result sets are quick to scan.
-        '5', '6' => if (csi_tail == '~') {
-            if (csi_final == '5') return selection -| RESULT_ROWS;
-            if (count > 0) return @min(selection + RESULT_ROWS, count - 1);
-        },
-        else => {},
+// Every key the widget acts on. Anything else — function keys, modified
+// arrows, mouse clicks, focus reports — is consumed and dropped, so a raw
+// escape sequence can never leak into the query as text.
+const Key = union(enum) {
+    text: u8, // printable ASCII, typed into the query
+    backspace,
+    enter,
+    tab,
+    escape,
+    up,
+    down,
+    page_up,
+    page_down,
+    wheel_up,
+    wheel_down,
+};
+
+// Bytes waiting to be decoded. A terminal writes an escape sequence in one
+// go, but read(2) can hand it over in pieces, so a sequence that is incomplete
+// at the end of a read stays buffered until the rest arrives — the previous
+// 4-byte buffer split long sequences (a wheel report is up to ten bytes) and
+// the leftover bytes were typed into the query.
+const Input = struct {
+    buf: [256]u8 = undefined,
+    len: usize = 0,
+
+    fn isEmpty(self: *const Input) bool {
+        return self.len == 0;
     }
-    return selection;
+
+    // Read whatever the terminal has into the free part of the buffer.
+    fn readInto(self: *Input) !usize {
+        if (self.len == self.buf.len) self.len = 0; // nothing decodable was in it
+        const n = try std.posix.read(STDIN_FD, self.buf[self.len..]);
+        self.len += n;
+        return n;
+    }
+
+    fn consume(self: *Input, n: usize) void {
+        std.mem.copyForwards(u8, self.buf[0 .. self.len - n], self.buf[n..self.len]);
+        self.len -= n;
+    }
+
+    // Decode the next event, skipping sequences the widget has no use for.
+    // Returns null when the buffer is empty or holds an incomplete sequence.
+    fn next(self: *Input) ?Key {
+        while (self.len > 0) {
+            const first = self.buf[0];
+            if (first != 0x1b) {
+                self.consume(1);
+                if (first >= 32 and first < 127) return .{ .text = first };
+                switch (first) {
+                    '\r', '\n' => return .enter,
+                    '\t' => return .tab,
+                    127, 8 => return .backspace,
+                    else => continue, // other control bytes
+                }
+            }
+
+            // Escape: a sequence, or a bare Esc held back for the grace period.
+            if (self.len == 1) return null;
+            if (self.buf[1] == '[') {
+                // CSI: parameters, then a final byte in 0x40..=0x7e.
+                var i: usize = 2;
+                while (i < self.len and (self.buf[i] < 0x40 or self.buf[i] > 0x7e)) : (i += 1) {}
+                if (i == self.len) return null; // incomplete
+                const final = self.buf[i];
+                const params = self.buf[2..i];
+
+                // X10 mouse: "ESC [ M" then three raw bytes (button, x, y).
+                if (final == 'M' and params.len == 0) {
+                    if (self.len < i + 4) return null;
+                    const button = self.buf[i + 1] -% 32;
+                    self.consume(i + 4);
+                    switch (button) {
+                        64 => return .wheel_up,
+                        65 => return .wheel_down,
+                        else => continue,
+                    }
+                }
+
+                // Decode before consuming: `params` points into buf, and
+                // consume() shifts the buffer down, so reading it afterwards
+                // would decode the next sequence's parameters instead of this
+                // one's (page-up arriving as page-down, wheel-up as wheel-down).
+                const key = csiKey(params, final);
+                self.consume(i + 1);
+                if (key) |k| return k;
+                continue;
+            }
+            if (self.buf[1] == 'O') {
+                // SS3: application-mode cursor keys.
+                if (self.len < 3) return null;
+                const c = self.buf[2];
+                self.consume(3);
+                switch (c) {
+                    'A' => return .up,
+                    'B' => return .down,
+                    else => continue,
+                }
+            }
+
+            // ESC followed by something that is not a sequence: the Esc key.
+            self.consume(1);
+            return .escape;
+        }
+        return null;
+    }
+
+    // The grace period expired with bytes still pending: whatever was there
+    // never became a sequence, so it was a bare Esc. Drop the fragment instead
+    // of letting it reach the query.
+    fn forceEscape(self: *Input) Key {
+        self.len = 0;
+        return .escape;
+    }
+};
+
+// Map a complete CSI sequence to a key. `params` is everything between "ESC ["
+// and the final byte: "A" keys have none, "~" keys carry a number, mouse
+// reports carry a button and coordinates.
+fn csiKey(params: []const u8, final: u8) ?Key {
+    switch (final) {
+        'A' => return .up,
+        'B' => return .down,
+        // SGR mouse: "ESC [ < button ; x ; y M|m". The urxvt encoding drops
+        // the '<'. Only the wheel matters; clicks and releases are dropped.
+        'M', 'm' => {
+            var rest = params;
+            if (rest.len > 0 and rest[0] == '<') rest = rest[1..];
+            const button = firstNumber(rest) orelse return null;
+            return switch (button) {
+                64 => .wheel_up,
+                65 => .wheel_down,
+                else => null,
+            };
+        },
+        '~' => {
+            const n = firstNumber(params) orelse return null;
+            return switch (n) {
+                5 => .page_up,
+                6 => .page_down,
+                else => null,
+            };
+        },
+        else => return null,
+    }
 }
 
-test "applyCsiNav: up/down arrows step by one and clamp at both ends" {
+// Leading decimal number of a CSI parameter list ("5" in "5;2"), or null when
+// the list does not start with a digit.
+fn firstNumber(s: []const u8) ?u32 {
+    var i: usize = 0;
+    while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {}
+    if (i == 0) return null;
+    return std.fmt.parseInt(u32, s[0..i], 10) catch null;
+}
+
+// Move the selection `rows` towards the start (`down == false`) or the end,
+// clamped into the result set. Pure, so the wheel, the page keys, and the
+// arrows all share one set of clamping rules.
+fn move(selection: usize, count: usize, rows: usize, down: bool) usize {
+    if (count == 0) return 0;
+    return if (down) @min(selection + rows, count - 1) else selection -| rows;
+}
+
+test "move: arrows step by one, wheel by WHEEL_ROWS, page by RESULT_ROWS" {
+    const count: usize = 100;
+    try std.testing.expectEqual(@as(usize, 4), move(5, count, 1, false));
+    try std.testing.expectEqual(@as(usize, 6), move(5, count, 1, true));
+    try std.testing.expectEqual(@as(usize, 2), move(5, count, WHEEL_ROWS, false));
+    try std.testing.expectEqual(@as(usize, 8), move(5, count, WHEEL_ROWS, true));
+    try std.testing.expectEqual(@as(usize, 15), move(5, count, 10, true));
+    try std.testing.expectEqual(@as(usize, 0), move(5, count, 10, false));
+}
+
+test "move: clamps at both ends and on an empty result set" {
     const count: usize = 10;
-    try std.testing.expectEqual(@as(usize, 4), applyCsiNav('A', 0, 5, count)); // up
-    try std.testing.expectEqual(@as(usize, 6), applyCsiNav('B', 0, 5, count)); // down
-    try std.testing.expectEqual(@as(usize, 0), applyCsiNav('A', 0, 0, count)); // up at top stays
-    try std.testing.expectEqual(@as(usize, 9), applyCsiNav('B', 0, 9, count)); // down at bottom stays
-    try std.testing.expectEqual(@as(usize, 0), applyCsiNav('B', 0, 0, 0)); // empty result set
+    try std.testing.expectEqual(@as(usize, 0), move(1, count, 5, false));
+    try std.testing.expectEqual(@as(usize, 9), move(8, count, 5, true));
+    try std.testing.expectEqual(@as(usize, 9), move(9, count, 1, true)); // down at the last row stays
+    try std.testing.expectEqual(@as(usize, 8), move(9, count, 1, false)); // up by one
+    try std.testing.expectEqual(@as(usize, 0), move(0, 0, 5, true));
+    try std.testing.expectEqual(@as(usize, 0), move(0, 0, 5, false));
 }
 
-test "applyCsiNav: page up/down jump a full RESULT_ROWS page and clamp" {
-    const saved_rows = RESULT_ROWS;
-    defer RESULT_ROWS = saved_rows;
-    RESULT_ROWS = 5;
-    const count: usize = 23;
+test "Input decodes text, control keys, and arrows" {
+    var input = Input{};
+    const bytes = "ab\t\r\x7f\x1b[A\x1b[B\x1bOA\x1bOB";
+    @memcpy(input.buf[0..bytes.len], bytes);
+    input.len = bytes.len;
 
-    try std.testing.expectEqual(@as(usize, 7), applyCsiNav('5', '~', 12, count)); // page up
-    try std.testing.expectEqual(@as(usize, 17), applyCsiNav('6', '~', 12, count)); // page down
-    try std.testing.expectEqual(@as(usize, 0), applyCsiNav('5', '~', 3, count)); // page up clamps at top
-    try std.testing.expectEqual(@as(usize, 22), applyCsiNav('6', '~', 20, count)); // page down clamps at last row
-    try std.testing.expectEqual(@as(usize, 0), applyCsiNav('6', '~', 0, 0)); // page down on empty set
+    try std.testing.expectEqual(Key{ .text = 'a' }, input.next().?);
+    try std.testing.expectEqual(Key{ .text = 'b' }, input.next().?);
+    try std.testing.expectEqual(Key.tab, input.next().?);
+    try std.testing.expectEqual(Key.enter, input.next().?);
+    try std.testing.expectEqual(Key.backspace, input.next().?);
+    try std.testing.expectEqual(Key.up, input.next().?);
+    try std.testing.expectEqual(Key.down, input.next().?);
+    try std.testing.expectEqual(Key.up, input.next().?);
+    try std.testing.expectEqual(Key.down, input.next().?);
+    try std.testing.expectEqual(@as(?Key, null), input.next());
+    try std.testing.expect(input.isEmpty());
 }
 
-test "applyCsiNav: page keys require the tilde terminator" {
-    // A truncated 3-byte read (ESC [ 5 with no ~) must not move the selection —
-    // otherwise a stray escape sequence would page unexpectedly.
-    try std.testing.expectEqual(@as(usize, 7), applyCsiNav('5', 0, 7, 20));
-    try std.testing.expectEqual(@as(usize, 7), applyCsiNav('6', 0, 7, 20));
-    try std.testing.expectEqual(@as(usize, 7), applyCsiNav('5', 'x', 7, 20));
+test "Input decodes page keys and the wheel in both mouse encodings" {
+    var input = Input{};
+    const bytes = "\x1b[5~\x1b[6~\x1b[<64;20;10M\x1b[<65;20;10M\x1b[M`!!\x1b[Ma!!";
+    @memcpy(input.buf[0..bytes.len], bytes);
+    input.len = bytes.len;
+
+    try std.testing.expectEqual(Key.page_up, input.next().?);
+    try std.testing.expectEqual(Key.page_down, input.next().?);
+    // SGR: "ESC [ < 64 ; x ; y M" and "ESC [ < 65 ; x ; y M".
+    try std.testing.expectEqual(Key.wheel_up, input.next().?);
+    try std.testing.expectEqual(Key.wheel_down, input.next().?);
+    // X10: "ESC [ M" plus (button + 32, x + 32, y + 32).
+    try std.testing.expectEqual(Key.wheel_up, input.next().?);
+    try std.testing.expectEqual(Key.wheel_down, input.next().?);
+    try std.testing.expectEqual(@as(?Key, null), input.next());
 }
 
-test "applyCsiNav: unrelated CSI keys leave the selection alone" {
-    try std.testing.expectEqual(@as(usize, 7), applyCsiNav('C', 0, 7, 20)); // right arrow
-    try std.testing.expectEqual(@as(usize, 7), applyCsiNav('D', 0, 7, 20)); // left arrow
-    try std.testing.expectEqual(@as(usize, 7), applyCsiNav('H', 0, 7, 20)); // home
+test "Input keeps a sequence split across reads buffered until it completes" {
+    var input = Input{};
+    @memcpy(input.buf[0..2], "\x1b[");
+    input.len = 2;
+    try std.testing.expectEqual(@as(?Key, null), input.next()); // incomplete
+
+    @memcpy(input.buf[2..4], "5~");
+    input.len = 4;
+    try std.testing.expectEqual(Key.page_up, input.next().?);
+
+    // A wheel report split mid-parameter must not leak digits as text.
+    @memcpy(input.buf[0..5], "\x1b[<65");
+    input.len = 5;
+    try std.testing.expectEqual(@as(?Key, null), input.next());
+    @memcpy(input.buf[5..12], ";20;10M");
+    input.len = 12;
+    try std.testing.expectEqual(Key.wheel_down, input.next().?);
+    try std.testing.expect(input.isEmpty());
+}
+
+test "Input drops clicks, function keys, and releases instead of typing them" {
+    var input = Input{};
+    const bytes = "\x1b[<0;5;5M\x1b[<0;5;5m\x1b[15~\x1b[1;5A\x1b[I";
+    @memcpy(input.buf[0..bytes.len], bytes);
+    input.len = bytes.len;
+
+    // Ctrl-Up is still "up"; everything else yields nothing at all.
+    try std.testing.expectEqual(Key.up, input.next().?);
+    try std.testing.expectEqual(@as(?Key, null), input.next());
+    try std.testing.expect(input.isEmpty());
+}
+
+test "Input holds a lone Esc until the caller's grace period expires" {
+    var input = Input{};
+    input.buf[0] = 0x1b;
+    input.len = 1;
+    try std.testing.expectEqual(@as(?Key, null), input.next()); // waits
+    try std.testing.expect(!input.isEmpty());
+    try std.testing.expectEqual(Key.escape, input.forceEscape()); // then cancels
+    try std.testing.expect(input.isEmpty());
 }
 
 fn stdinIsTty(io: std.Io) bool {
@@ -466,11 +743,52 @@ fn runPlain(gpa: std.mem.Allocator, io: std.Io, query: []const u8, mode: Mode, e
     return null;
 }
 
-// A key hint with dim brackets and a pink letter: dim '[', pink label, dim ']'.
-// Comptime-built so it's a plain string literal — the widget always renders raw
-// ANSI (it only runs on a real tty).
-fn keyHint(comptime label: []const u8) []const u8 {
-    return output.C_DIM ++ "[" ++ output.C_RESET ++ output.C_PINK ++ label ++ output.C_RESET ++ output.C_DIM ++ "]" ++ output.C_RESET;
+// One footer hint: the bracketed key and what it does. `pink` keeps the styling
+// the footer had before — action keys in pink, navigation hints dim.
+const Hint = struct { label: []const u8, action: []const u8, pink: bool = false };
+
+fn hint(label: []const u8, action: []const u8, pink: bool) void {
+    const DIM = output.C_DIM;
+    const RST = output.C_RESET;
+    if (pink) {
+        output.p("{s}[{s}{s}{s}{s}]{s}{s} {s}", .{ DIM, RST, output.C_PINK, label, RST, DIM, RST, action });
+    } else {
+        output.p("{s}[{s}]{s} {s}", .{ DIM, label, RST, action });
+    }
+}
+
+// The footer hints, dropping whole hints from the end when the terminal is too
+// narrow to hold them. A hint must never be cut in half — a clipped ANSI
+// fragment prints garbage, and a row that wraps adds a physical line the layout
+// budget did not account for. A widget one row too tall scrolls the screen on
+// every redraw, which is exactly the drift this row has to avoid.
+fn renderHints(mode: Mode) void {
+    const package_hints = [_]Hint{
+        .{ .label = "enter", .action = "install", .pink = true },
+        .{ .label = "tab", .action = "info", .pink = true },
+        .{ .label = "up/down", .action = "nav" },
+        .{ .label = "wheel/pg", .action = "scroll" },
+        .{ .label = "esc", .action = "cancel", .pink = true },
+    };
+    const option_hints = [_]Hint{
+        .{ .label = "up/down", .action = "nav" },
+        .{ .label = "wheel/pg", .action = "scroll" },
+        .{ .label = "esc", .action = "cancel", .pink = true },
+    };
+    const hints: []const Hint = if (mode == .packages) &package_hints else &option_hints;
+
+    output.p("{s}", .{GUTTER});
+    var used: usize = GUTTER.len;
+    for (hints, 0..) |h, i| {
+        // "[label] action" plus the two-space separator before the next hint.
+        const sep: usize = if (i > 0) 2 else 0;
+        const width = sep + h.label.len + 2 + 1 + h.action.len;
+        if (i > 0 and used + width > WIDGET_WIDTH) break;
+        if (i > 0) output.p("  ", .{});
+        hint(h.label, h.action, h.pink);
+        used += width;
+    }
+    output.p("\n", .{});
 }
 
 fn renderWidget(query: []const u8, packages: []types.NixPackage, opts: []api.NixOption, selection: usize, mode: Mode, searching: bool, detail: Detail) void {
@@ -569,7 +887,6 @@ fn renderWidget(query: []const u8, packages: []types.NixPackage, opts: []api.Nix
     // Detail pane: selected package/option. Every arm emits exactly
     // DETAIL_LINES rows (wrapped content + blanks) so the widget stays
     // WIDGET_LINES tall and the cursor-up count in the key loop stays correct.
-    const GUTTER = "   ";
     if (count > 0 and mode == .packages) {
         const pkg = packages[sel];
         // Row 0: leaf name + version (the set name is the last row's attr).
@@ -627,13 +944,7 @@ fn renderWidget(query: []const u8, packages: []types.NixPackage, opts: []api.Nix
 
     // Controls + padding to reach WIDGET_LINES.
     output.raw(CLR);
-    if (mode == .packages) {
-        output.p("{s}{s} install  {s} info  {s}[up/down]{s} nav  {s}[pgup/pgdn]{s} page  {s} cancel\n", .{
-            GUTTER, keyHint("enter"), keyHint("tab"), DIM, RST, DIM, RST, keyHint("esc"),
-        });
-    } else {
-        output.p("{s}{s}[up/down]{s} nav  {s}[pgup/pgdn]{s} page  {s} cancel\n", .{ GUTTER, DIM, RST, DIM, RST, keyHint("esc") });
-    }
+    renderHints(mode);
     // Padding to reach WIDGET_LINES. Layout budget so far: header(1) + blank(1)
     // + RESULT_ROWS + rule(1) + DETAIL_LINES + blank(1) + controls(1) =
     // FIXED_LINES + RESULT_ROWS + DETAIL_LINES = WIDGET_LINES, so this loop only

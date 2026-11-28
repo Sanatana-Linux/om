@@ -42,6 +42,9 @@ fn defaultAction() std.posix.Sigaction {
 // without this handler installed — a signal handler that swallows SIGTERM
 // and keeps running is worse than the ghosting bug it's fixing.
 fn restoreAndReraise(sig: std.posix.SIG) callconv(.c) void {
+    // Mouse reporting off first: the termios restore below decides how the
+    // terminal interprets bytes, not whether it keeps reporting them.
+    mouseDisable();
     restoreSavedTermios(STDIN_FD);
     var dfl = defaultAction();
     std.posix.sigaction(sig, &dfl, null);
@@ -91,6 +94,36 @@ pub fn rawModeDisable(fd: std.posix.fd_t, saved: std.posix.termios) void {
     std.posix.tcsetattr(fd, .FLUSH, saved) catch {};
     restoreDefaultSignalHandlers();
     g_saved = null;
+}
+
+// --- Mouse reporting ---
+//
+// The result list takes its scroll input from the wheel. Without mouse
+// reporting the terminal keeps the wheel for itself and scrolls its viewport,
+// which walks the widget off its frame: the widget redraws from a fixed top
+// row, so a viewport that moved underneath it turns every redraw into junk.
+// 1000h reports button presses/releases (the wheel arrives as buttons 64/65);
+// 1006h asks for the SGR encoding, which is unambiguous and not limited to
+// 223 columns the way the original X10 encoding is.
+//
+// Short of SIGKILL, turning reporting back off is mandatory — a terminal left
+// in reporting mode feeds escape sequences to whatever the user runs next.
+const MOUSE_ON = "\x1b[?1000h\x1b[?1006h";
+const MOUSE_OFF = "\x1b[?1006l\x1b[?1000l";
+
+// Unbuffered, signal-handler-safe write to stdout — the disable path has to run
+// from restoreAndReraise, where allocating an Io writer or touching the output
+// buffer would be unsafe.
+fn writeStdout(bytes: []const u8) void {
+    _ = std.posix.system.write(std.posix.STDOUT_FILENO, bytes.ptr, bytes.len);
+}
+
+pub fn mouseEnable() void {
+    writeStdout(MOUSE_ON);
+}
+
+pub fn mouseDisable() void {
+    writeStdout(MOUSE_OFF);
 }
 
 // --- Tests ---

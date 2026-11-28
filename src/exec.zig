@@ -908,7 +908,61 @@ pub fn getFreedBytes() u64 {
     return freed_bytes;
 }
 
-// Comprehensive clean: clear caches, old generations, garbage collect, report freed space
+// Every profile that keeps store paths alive. A bare `nix-collect-garbage`
+// frees almost nothing while old generations exist, so these have to be pruned
+// before collecting — that is the difference between om's clean and the handful
+// of paths nix-janitor used to find afterwards. `--delete-generations +N` keeps
+// the N newest, so one invocation per profile is enough.
+//
+// The user-owned profiles must run as the invoking user (their $HOME and
+// $XDG_STATE_HOME), which is also why they cannot be folded into the sudo run:
+// sudo resets HOME to /root.
+const USER_PRUNE_SCRIPT =
+    \\state=${{XDG_STATE_HOME:-$HOME/.local/state}}/nix/profiles
+    \\for p in "$state/home-manager" "$state/profile" "$state/channels" "/nix/var/nix/profiles/per-user/$USER/profile"; do
+    \\  [ -e "$p" ] || continue
+    \\  nix-env -p "$p" --delete-generations +{d} >/dev/null 2>&1 || true
+    \\done
+;
+
+// System and root-owned profiles need root. /root's own state profiles are
+// spelled out because sudo's HOME is /root rather than the caller's.
+const ROOT_PRUNE_SCRIPT =
+    \\for p in /nix/var/nix/profiles/system /nix/var/nix/profiles/default /nix/var/nix/profiles/per-user/*/profile /root/.local/state/nix/profiles/home-manager /root/.local/state/nix/profiles/profile; do
+    \\  [ -e "$p" ] || continue
+    \\  nix-env -p "$p" --delete-generations +{d} >/dev/null 2>&1 || true
+    \\done
+;
+
+fn userPruneScript(gpa: std.mem.Allocator, retain: u32) ![]u8 {
+    return std.fmt.allocPrint(gpa, USER_PRUNE_SCRIPT, .{retain});
+}
+
+fn rootPruneScript(gpa: std.mem.Allocator, retain: u32) ![]u8 {
+    return std.fmt.allocPrint(gpa, ROOT_PRUNE_SCRIPT, .{retain});
+}
+
+test "prune scripts target every profile and keep the requested count" {
+    const a = std.testing.allocator;
+
+    const user = try userPruneScript(a, 3);
+    defer a.free(user);
+    // home-manager and the XDG profile are the ones a plain root GC misses.
+    try std.testing.expect(std.mem.indexOf(u8, user, "${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles") != null);
+    try std.testing.expect(std.mem.indexOf(u8, user, "$state/home-manager") != null);
+    try std.testing.expect(std.mem.indexOf(u8, user, "$state/profile") != null);
+    try std.testing.expect(std.mem.indexOf(u8, user, "--delete-generations +3") != null);
+
+    const root = try rootPruneScript(a, 7);
+    defer a.free(root);
+    try std.testing.expect(std.mem.indexOf(u8, root, "/nix/var/nix/profiles/system") != null);
+    try std.testing.expect(std.mem.indexOf(u8, root, "/nix/var/nix/profiles/per-user/*/profile") != null);
+    try std.testing.expect(std.mem.indexOf(u8, root, "--delete-generations +7") != null);
+}
+
+// Comprehensive clean: prune old generations of every profile, clear user
+// caches, collect garbage, report the freed space. `delete_old` (`--all`) keeps
+// only the current generation; otherwise `keep` generations survive.
 pub fn comprehensiveClean(io: std.Io, machine: *const types.Machine, gpa: std.mem.Allocator, delete_old: bool, keep: u32) !u8 {
     // Measure store size before
     const before = try capture(gpa, io, machine, &.{ "sh", "-c", "du -sb /nix/store 2>/dev/null | cut -f1" });
@@ -918,20 +972,28 @@ pub fn comprehensiveClean(io: std.Io, machine: *const types.Machine, gpa: std.me
     // Clear user caches
     _ = try stream(io, machine, gpa, &.{ "sh", "-c", "rm -rf ~/.cache/nix ~/.cache/nixpkgs 2>/dev/null; true" });
 
-    // Clear nix-env stale packages
-    _ = try stream(io, machine, gpa, &.{ "sh", "-c", "nix-env --delete-generations old 2>/dev/null; true" });
+    // Prune generations before collecting. Only pruning the system profile (as
+    // om used to) leaves home-manager, per-user, and XDG profile generations
+    // rooting their closures, so the GC that follows reclaims next to nothing.
+    const retain: u32 = if (delete_old) 1 else keep;
 
-    // Clear nix profile stale packages
-    _ = try stream(io, machine, gpa, &.{ "sh", "-c", "nix profile list 2>/dev/null | grep -v 'nixpkgs#' | awk '{print $1}' | xargs -r nix profile remove 2>/dev/null; true" });
+    output.printSubstep("pruning generations  user profiles", .{});
+    const user_script = try userPruneScript(gpa, retain);
+    defer gpa.free(user_script);
+    _ = try stream(io, machine, gpa, &.{ "sh", "-c", user_script });
 
-    // Delete old system generations
-    if (delete_old) {
-        _ = try stream(io, machine, gpa, &.{ "sudo", "nix-collect-garbage", "-d" });
-    } else {
-        const cmd = try std.fmt.allocPrint(gpa, "nix-env -p {s} --delete-generations +{d} && nix-collect-garbage", .{ SYSTEM_PROFILE, keep });
-        defer gpa.free(cmd);
-        _ = try stream(io, machine, gpa, &.{ "sudo", "sh", "-c", cmd });
+    output.printSubstep("pruning generations  system profiles", .{});
+    const root_script = try rootPruneScript(gpa, retain);
+    defer gpa.free(root_script);
+    const prune_code = try stream(io, machine, gpa, &.{ "sudo", "sh", "-c", root_script });
+    if (prune_code != 0) {
+        errors.error_info.setMessage("could not prune the system profile", .{});
+        errors.error_info.setSuggestion("run `sudo -v` first, or check that the configured machine is reachable", .{});
+        return error.ProcessFailed;
     }
+
+    output.printSubstep("collecting garbage", .{});
+    const gc_code = try stream(io, machine, gpa, &.{ "sudo", "nix-collect-garbage" });
 
     // Measure store size after
     const after = try capture(gpa, io, machine, &.{ "sh", "-c", "du -sb /nix/store 2>/dev/null | cut -f1" });
@@ -945,7 +1007,7 @@ pub fn comprehensiveClean(io: std.Io, machine: *const types.Machine, gpa: std.me
     // Store the freed amount in a global for the command handler to read
     setFreedBytes(before_bytes -| after_bytes);
 
-    return 0;
+    return gc_code;
 }
 
 // --- Channels ---
@@ -987,31 +1049,467 @@ pub fn channelRemove(io: std.Io, machine: *const types.Machine, gpa: std.mem.All
 
 // --- Sync ---
 
-// Sync external repos: dynamically loop through the subdirectories of
-// /etc/nixos/external that contain a .git directory, pull/add/commit/push each,
-// then do the same for the main /etc/nixos repository itself. Every git step is
-// best-effort (|| true) so one failing repo doesn't abort the loop.
-pub fn syncSubmodules(io: std.Io, machine: *const types.Machine, gpa: std.mem.Allocator) !u8 {
-    // Run a shell script that:
-    // 0. Initializes any submodule whose worktree is missing (see initSubmodulesScript).
-    // 1. For each subdir of /etc/nixos/external with a .git dir: git pull, git add -A,
-    //    git commit -m "om sync: auto-update", git push
-    // 2. Then in the main repo: git pull, git add -A, git commit -m "om sync: auto-update", git push
-    const script =
-        \\cd /etc/nixos && \
-        \\(git submodule status 2>/dev/null | grep -q '^-' && git submodule update --init --recursive || true) && \
-        \\for d in external/*/; do \
-        \\  if [ -d "$d/.git" ]; then \
-        \\    (cd "$d" && git pull || true && git add -A && git commit -m "om sync: auto-update" || true && git push || true); \
-        \\  fi; \
-        \\done && \
-        \\git pull || true && \
-        \\git add -A && \
-        \\git commit -m "om sync: auto-update" || true && \
-        \\git push || true
-    ;
-    return stream(io, machine, gpa, &.{ "sh", "-c", script });
+// The sync script: every git repository below <config-root>/external is
+// fetched, moved to the branch origin points at, committed, merged with
+// origin and pushed; then the config root itself, which records the commits
+// its submodules moved to.
+//
+// It is a POSIX shell script because it has to run on the machine being
+// synced, over ssh when that machine is not this one. The config root
+// arrives as $1, so a path with spaces or quotes never has to survive being
+// pasted into the script text.
+const sync_script =
+    \\# om sync - recursively sync the git repositories of a config tree.
+    \\#
+    \\#   om-sync <config-root>
+    \\#
+    \\# Every git worktree below <config-root>/external is synced, deepest first,
+    \\# and then <config-root> itself. Per repository:
+    \\#
+    \\#   fetch -> move to the branch origin points at (main/master) -> commit
+    \\#   local work -> merge origin's branch into it -> push
+    \\#
+    \\# The merge keeps both sides: changes that do not conflict are taken from
+    \\# either side, and where they do conflict the local side wins. Nothing is
+    \\# overwritten, no history is rewritten, and a repository that cannot be
+    \\# synced is reported and skipped rather than blocking the rest.
+    \\
+    \\set -u
+    \\
+    \\root=${1:-}
+    \\if [ -z "$root" ]; then
+    \\    echo "om sync: config root required" >&2
+    \\    exit 2
+    \\fi
+    \\
+    \\# A trailing slash would only upset the labels, not the paths; drop it.
+    \\[ "$root" = "/" ] || root=${root%/}
+    \\
+    \\if ! command -v git >/dev/null 2>&1; then
+    \\    echo "om sync: git is not installed" >&2
+    \\    exit 2
+    \\fi
+    \\
+    \\external="$root/external"
+    \\synced=0
+    \\skipped=0
+    \\failed=0
+    \\
+    \\say() {
+    \\    printf '   -> %s\n' "$*"
+    \\}
+    \\
+    \\# $1 as the user knows it: "external/om", or "config root".
+    \\rel() {
+    \\    case "$1" in
+    \\        "$root") printf 'config root' ;;
+    \\        "$root"/*) printf '%s' "${1#"$root"/}" ;;
+    \\        *) printf '%s' "$1" ;;
+    \\    esac
+    \\}
+    \\
+    \\# A directory that is the root of its own repository. `git rev-parse` alone
+    \\# is not enough: it answers "yes" for any directory inside a repository,
+    \\# which would make a plain folder under external/ look like a repository of
+    \\# its own.
+    \\is_repo() {
+    \\    [ -e "$1/.git" ] || return 1
+    \\    top=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) || return 1
+    \\    here=$(cd "$1" 2>/dev/null && pwd -P) || return 1
+    \\    [ "$top" = "$here" ]
+    \\}
+    \\
+    \\# Repository roots below $1, deepest first, so a parent records the new
+    \\# commit of a child it holds.
+    \\repos_below() {
+    \\    [ -d "$1" ] || return 0
+    \\    find "$1" -name .git -print -prune 2>/dev/null |
+    \\        sed 's|/\.git$||' |
+    \\        awk -F/ '{ print NF "\t" $0 }' |
+    \\        sort -k1,1nr |
+    \\        cut -f2-
+    \\}
+    \\
+    \\# The branch origin points at: origin/HEAD when it is known, else main,
+    \\# else master.
+    \\default_branch() {
+    \\    branch=$(git -C "$1" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')
+    \\    if [ -n "$branch" ]; then
+    \\        printf '%s' "$branch"
+    \\        return 0
+    \\    fi
+    \\    if git -C "$1" show-ref --verify --quiet refs/remotes/origin/main; then
+    \\        printf 'main'
+    \\    elif git -C "$1" show-ref --verify --quiet refs/remotes/origin/master; then
+    \\        printf 'master'
+    \\    else
+    \\        git -C "$1" branch --show-current 2>/dev/null
+    \\    fi
+    \\}
+    \\
+    \\sync_repo() {
+    \\    dir="$1"
+    \\
+    \\    if ! git -C "$dir" remote get-url origin >/dev/null 2>&1; then
+    \\        say "$(rel "$dir"): no origin remote - skipped"
+    \\        skipped=$((skipped + 1))
+    \\        return 0
+    \\    fi
+    \\
+    \\    # Never commit on top of an operation someone left half-finished. The
+    \\    # conflict markers belong to a human, not to an auto-update commit.
+    \\    git_dir=$(git -C "$dir" rev-parse --absolute-git-dir 2>/dev/null)
+    \\    if [ -e "$git_dir/MERGE_HEAD" ] || [ -d "$git_dir/rebase-merge" ] || [ -d "$git_dir/rebase-apply" ]; then
+    \\        say "$(rel "$dir"): unfinished merge or rebase - skipped"
+    \\        skipped=$((skipped + 1))
+    \\        failed=$((failed + 1))
+    \\        return 1
+    \\    fi
+    \\
+    \\    # Bring the remote refs up to date before deciding anything from them.
+    \\    if ! err=$(git -C "$dir" fetch --prune --quiet origin 2>&1); then
+    \\        say "$(rel "$dir"): fetch failed - skipped"
+    \\        [ -n "$err" ] && printf '      %s\n' "$err"
+    \\        skipped=$((skipped + 1))
+    \\        failed=$((failed + 1))
+    \\        return 1
+    \\    fi
+    \\
+    \\    branch=$(default_branch "$dir")
+    \\    if [ -z "$branch" ]; then
+    \\        say "$(rel "$dir"): no branch on origin - skipped"
+    \\        skipped=$((skipped + 1))
+    \\        failed=$((failed + 1))
+    \\        return 1
+    \\    fi
+    \\
+    \\    current=$(git -C "$dir" branch --show-current 2>/dev/null)
+    \\    if [ "$current" != "$branch" ]; then
+    \\        # Move to the branch origin points at, carrying local changes along.
+    \\        dirty=$(git -C "$dir" status --porcelain)
+    \\        if [ -n "$dirty" ]; then
+    \\            if ! git -C "$dir" stash push --include-untracked --message "om sync: autostash" >/dev/null 2>&1; then
+    \\                say "$(rel "$dir"): cannot stash local changes - skipped"
+    \\                skipped=$((skipped + 1))
+    \\                failed=$((failed + 1))
+    \\                return 1
+    \\            fi
+    \\        fi
+    \\        if ! git -C "$dir" checkout "$branch" >/dev/null 2>&1; then
+    \\            say "$(rel "$dir"): cannot switch to $branch - skipped"
+    \\            skipped=$((skipped + 1))
+    \\            failed=$((failed + 1))
+    \\            return 1
+    \\        fi
+    \\        if [ -n "$dirty" ]; then
+    \\            if ! git -C "$dir" stash pop >/dev/null 2>&1; then
+    \\                # The move conflicted. Keep the local side of the conflict,
+    \\                # the same rule the merge below follows.
+    \\                git -C "$dir" checkout --theirs -- . >/dev/null 2>&1 || true
+    \\                git -C "$dir" add -A >/dev/null 2>&1 || true
+    \\                if git -C "$dir" ls-files -u | grep -q .; then
+    \\                    git -C "$dir" reset --hard --quiet HEAD
+    \\                    say "$(rel "$dir"): conflict moving local changes to $branch - kept in stash"
+    \\                    skipped=$((skipped + 1))
+    \\                    failed=$((failed + 1))
+    \\                    return 1
+    \\                fi
+    \\            fi
+    \\        fi
+    \\    fi
+    \\
+    \\    # Commit what is in the working tree first: the merge below then stacks
+    \\    # it on top of the changes coming from origin instead of refusing to run.
+    \\    git -C "$dir" add -A
+    \\    if ! git -C "$dir" diff --cached --quiet; then
+    \\        if ! err=$(git -C "$dir" commit --quiet --message "om sync: auto-update" 2>&1); then
+    \\            say "$(rel "$dir"): commit failed - skipped"
+    \\            [ -n "$err" ] && printf '      %s\n' "$err"
+    \\            skipped=$((skipped + 1))
+    \\            failed=$((failed + 1))
+    \\            return 1
+    \\        fi
+    \\    fi
+    \\
+    \\    # Merge, do not rebase: the local commit stays on top of origin's, and
+    \\    # changes that do not conflict are taken from both sides.
+    \\    if ! err=$(git -C "$dir" merge --no-edit --quiet -X ours "origin/$branch" 2>&1); then
+    \\        git -C "$dir" merge --abort >/dev/null 2>&1 || true
+    \\        say "$(rel "$dir"): merge conflict - left for manual resolution"
+    \\        [ -n "$err" ] && printf '      %s\n' "$err"
+    \\        skipped=$((skipped + 1))
+    \\        failed=$((failed + 1))
+    \\        return 1
+    \\    fi
+    \\
+    \\    # Push, and if the remote moved while we worked, merge it and try again.
+    \\    attempt=1
+    \\    while :; do
+    \\        if git -C "$dir" push --quiet origin "HEAD:refs/heads/$branch" >/dev/null 2>&1; then
+    \\            say "$(rel "$dir"): synced ($branch)"
+    \\            synced=$((synced + 1))
+    \\            return 0
+    \\        fi
+    \\        attempt=$((attempt + 1))
+    \\        if [ "$attempt" -gt 3 ]; then
+    \\            say "$(rel "$dir"): push rejected - skipped"
+    \\            skipped=$((skipped + 1))
+    \\            failed=$((failed + 1))
+    \\            return 1
+    \\        fi
+    \\        git -C "$dir" fetch --prune --quiet origin >/dev/null 2>&1 || true
+    \\        if ! git -C "$dir" merge --no-edit --quiet -X ours "origin/$branch" >/dev/null 2>&1; then
+    \\            git -C "$dir" merge --abort >/dev/null 2>&1 || true
+    \\            say "$(rel "$dir"): merge conflict - left for manual resolution"
+    \\            skipped=$((skipped + 1))
+    \\            failed=$((failed + 1))
+    \\            return 1
+    \\        fi
+    \\    done
+    \\}
+    \\
+    \\# Make sure the submodules are there before looking for repositories.
+    \\if [ -d "$external" ] && git -C "$root" submodule status --recursive 2>/dev/null | grep -q '^-'; then
+    \\    git -C "$root" submodule update --init --recursive >/dev/null 2>&1 || true
+    \\fi
+    \\
+    \\# Read the repository list line by line, so paths with spaces survive.
+    \\repos=$(repos_below "$external")
+    \\while IFS= read -r dir; do
+    \\    [ -n "$dir" ] || continue
+    \\    if is_repo "$dir"; then
+    \\        sync_repo "$dir"
+    \\    fi
+    \\done <<EOF
+    \\$repos
+    \\EOF
+    \\
+    \\# The config root goes last: it records the commits its submodules moved to.
+    \\if is_repo "$root"; then
+    \\    sync_repo "$root"
+    \\fi
+    \\
+    \\printf '   synced %s, skipped %s\n' "$synced" "$skipped"
+    \\
+    \\[ "$failed" -eq 0 ] || exit 1
+    \\exit 0
+;
+
+// Sync the config tree: every git repository below <config_path>/external is
+// committed and pushed, deepest first, and then the config root itself.
+pub fn syncSubmodules(io: std.Io, machine: *const types.Machine, gpa: std.mem.Allocator, config_path: []const u8) !u8 {
+    return stream(io, machine, gpa, &.{ "sh", "-c", sync_script, "om-sync", config_path });
 }
+
+// --- Sync tests ---
+
+const TestFile = struct { path: []const u8, content: []const u8 };
+
+fn testGitCapture(a: std.mem.Allocator, io: std.Io, args: []const []const u8) ![]u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(a);
+    try argv.append(a, "git");
+    try argv.appendSlice(a, args);
+
+    const result = std.process.run(a, io, .{ .argv = argv.items }) catch return error.GitUnavailable;
+    defer a.free(result.stderr);
+    switch (result.term) {
+        .exited => |code| if (code != 0) {
+            std.debug.print("git {s} failed: {s}\n", .{ args[0], result.stderr });
+            a.free(result.stdout);
+            return error.GitFailed;
+        },
+        else => {
+            a.free(result.stdout);
+            return error.GitFailed;
+        },
+    }
+    return result.stdout;
+}
+
+fn testGit(a: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    const out = try testGitCapture(a, io, args);
+    a.free(out);
+}
+
+fn writeTestFile(io: std.Io, dir: std.Io.Dir, path: []const u8, content: []const u8) !void {
+    const f = try dir.createFile(io, path, .{});
+    defer f.close(io);
+    try f.writePositionalAll(io, content, 0);
+}
+
+fn writeTestFiles(io: std.Io, tmp: *std.testing.TmpDir, sub: []const u8, files: []const TestFile) !void {
+    var dir = try tmp.dir.openDir(io, sub, .{});
+    defer dir.close(io);
+    for (files) |f| try writeTestFile(io, dir, f.path, f.content);
+}
+
+// A bare origin plus a clone under config/external/<name>, with the initial
+// files committed and main pushed. Returns the clone path the caller frees.
+fn setupSyncRepo(
+    a: std.mem.Allocator,
+    io: std.Io,
+    tmp: *std.testing.TmpDir,
+    root: []const u8,
+    name: []const u8,
+    initial: []const TestFile,
+) ![]u8 {
+    const remote = try std.fs.path.join(a, &.{ root, "remotes", name });
+    defer a.free(remote);
+    const clone = try std.fs.path.join(a, &.{ root, "config", "external", name });
+    errdefer a.free(clone);
+    const sub = try std.fmt.allocPrint(a, "config/external/{s}", .{name});
+    defer a.free(sub);
+
+    try tmp.dir.createDirPath(io, "remotes");
+    try tmp.dir.createDirPath(io, "config/external");
+    try testGit(a, io, &.{ "init", "--quiet", "--bare", remote });
+    try testGit(a, io, &.{ "-C", remote, "symbolic-ref", "HEAD", "refs/heads/main" });
+    try testGit(a, io, &.{ "clone", "--quiet", remote, clone });
+
+    // A local identity keeps the test independent of the machine's git config.
+    try testGit(a, io, &.{ "-C", clone, "config", "user.name", "om test" });
+    try testGit(a, io, &.{ "-C", clone, "config", "user.email", "om@example.invalid" });
+    try testGit(a, io, &.{ "-C", clone, "config", "commit.gpgsign", "false" });
+
+    try writeTestFiles(io, tmp, sub, initial);
+    try testGit(a, io, &.{ "-C", clone, "add", "-A" });
+    try testGit(a, io, &.{ "-C", clone, "commit", "--quiet", "-m", "base" });
+    try testGit(a, io, &.{ "-C", clone, "push", "--quiet", "-u", "origin", "main" });
+    try testGit(a, io, &.{ "-C", clone, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/main" });
+    return clone;
+}
+
+// Push a change from a second clone, the way another machine would.
+fn pushFromElsewhere(
+    a: std.mem.Allocator,
+    io: std.Io,
+    tmp: *std.testing.TmpDir,
+    root: []const u8,
+    name: []const u8,
+    files: []const TestFile,
+) !void {
+    const remote = try std.fs.path.join(a, &.{ root, "remotes", name });
+    defer a.free(remote);
+    const scratch_name = try std.fmt.allocPrint(a, "scratch-{s}", .{name});
+    defer a.free(scratch_name);
+    const scratch = try std.fs.path.join(a, &.{ root, scratch_name });
+    defer a.free(scratch);
+
+    try testGit(a, io, &.{ "clone", "--quiet", remote, scratch });
+    try testGit(a, io, &.{ "-C", scratch, "config", "user.name", "om test" });
+    try testGit(a, io, &.{ "-C", scratch, "config", "user.email", "om@example.invalid" });
+    try testGit(a, io, &.{ "-C", scratch, "config", "commit.gpgsign", "false" });
+    try writeTestFiles(io, tmp, scratch_name, files);
+    try testGit(a, io, &.{ "-C", scratch, "add", "-A" });
+    try testGit(a, io, &.{ "-C", scratch, "commit", "--quiet", "-m", "elsewhere" });
+    try testGit(a, io, &.{ "-C", scratch, "push", "--quiet" });
+}
+
+fn gitAvailable(a: std.mem.Allocator, io: std.Io) bool {
+    const probe = std.process.run(a, io, .{ .argv = &.{ "git", "--version" } }) catch return false;
+    a.free(probe.stdout);
+    a.free(probe.stderr);
+    return true;
+}
+
+fn runSyncScript(a: std.mem.Allocator, io: std.Io, config: []const u8) !u8 {
+    const run = try std.process.run(a, io, .{ .argv = &.{ "sh", "-c", sync_script, "om-sync", config } });
+    defer a.free(run.stdout);
+    defer a.free(run.stderr);
+    const code: u8 = switch (run.term) {
+        .exited => |c| c,
+        else => 1,
+    };
+    if (code != 0) std.debug.print("sync script failed:\n{s}{s}\n", .{ run.stdout, run.stderr });
+    return code;
+}
+
+test "sync merges origin into each repository, pushes, and keeps local work on top" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    if (!gitAvailable(a, io)) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+    const config = try std.fs.path.join(a, &.{ root, "config" });
+    defer a.free(config);
+    const remote = try std.fs.path.join(a, &.{ root, "remotes", "alpha" });
+    defer a.free(remote);
+
+    const alpha = try setupSyncRepo(a, io, &tmp, root, "alpha", &.{
+        .{ .path = "file.txt", .content = "base\n" },
+    });
+    defer a.free(alpha);
+
+    try pushFromElsewhere(a, io, &tmp, root, "alpha", &.{
+        .{ .path = "remote.txt", .content = "remote\n" },
+    });
+    try writeTestFiles(io, &tmp, "config/external/alpha", &.{
+        .{ .path = "local.txt", .content = "local\n" },
+    });
+
+    try std.testing.expectEqual(@as(u8, 0), try runSyncScript(a, io, config));
+
+    // Everything from both sides survived, at home and on origin.
+    for ([_][]const u8{ "main:local.txt", "main:remote.txt" }) |spec| {
+        try testGit(a, io, &.{ "-C", alpha, "cat-file", "-e", spec });
+        try testGit(a, io, &.{ "-C", remote, "cat-file", "-e", spec });
+    }
+    // The merge commit is on top: the local commit was merged, not rebased.
+    const log = try testGitCapture(a, io, &.{ "-C", alpha, "log", "--format=%s", "-1" });
+    defer a.free(log);
+    try std.testing.expectEqualStrings("Merge remote-tracking branch 'origin/main'\n", log);
+    const status = try testGitCapture(a, io, &.{ "-C", alpha, "status", "--porcelain" });
+    defer a.free(status);
+    try std.testing.expectEqualStrings("", status);
+}
+
+test "sync keeps the local side of a conflict and still takes the rest of origin" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    if (!gitAvailable(a, io)) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+    const config = try std.fs.path.join(a, &.{ root, "config" });
+    defer a.free(config);
+    const remote = try std.fs.path.join(a, &.{ root, "remotes", "beta" });
+    defer a.free(remote);
+
+    const beta = try setupSyncRepo(a, io, &tmp, root, "beta", &.{
+        .{ .path = "conflict.txt", .content = "line1\nline2\nline3\n" },
+    });
+    defer a.free(beta);
+
+    try pushFromElsewhere(a, io, &tmp, root, "beta", &.{
+        .{ .path = "conflict.txt", .content = "line1\nREMOTE\nline3\n" },
+        .{ .path = "remote-only.txt", .content = "remote\n" },
+    });
+    try writeTestFiles(io, &tmp, "config/external/beta", &.{
+        .{ .path = "conflict.txt", .content = "line1\nLOCAL\nline3\n" },
+    });
+
+    try std.testing.expectEqual(@as(u8, 0), try runSyncScript(a, io, config));
+
+    // The conflicting hunk stayed local; the non-conflicting remote addition
+    // came along, and both were pushed.
+    for ([_][]const u8{ beta, remote }) |repo| {
+        const content = try testGitCapture(a, io, &.{ "-C", repo, "show", "main:conflict.txt" });
+        defer a.free(content);
+        try std.testing.expectEqualStrings("line1\nLOCAL\nline3\n", content);
+        try testGit(a, io, &.{ "-C", repo, "cat-file", "-e", "main:remote-only.txt" });
+    }
+}
+
 
 // --- Services ---
 
@@ -1309,10 +1807,6 @@ pub fn profileUpgrade(io: std.Io, machine: *const types.Machine, gpa: std.mem.Al
 }
 
 // --- Store ---
-
-pub fn storeGc(io: std.Io, machine: *const types.Machine, gpa: std.mem.Allocator) !u8 {
-    return stream(io, machine, gpa, &.{ "sudo", "nix-collect-garbage" });
-}
 
 pub fn storeVerify(io: std.Io, machine: *const types.Machine, gpa: std.mem.Allocator) !u8 {
     return stream(io, machine, gpa, &.{ "nix", "store", "verify", "--all" });

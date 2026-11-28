@@ -939,11 +939,16 @@ pub fn cleanStart(machine: []const u8, keep: u32, total: u32) void {
     p("{s}cleaning  {s}  keeping {d} of {d}\n", .{ hdr(), machine, keep, total });
 }
 
-// Fewer generations than the keep limit — there's nothing to collect. Avoids the
-// nonsensical 'keeping 5 of 1'.
+// Fewer generations than the keep limit — there is nothing to prune from the
+// system profile, but the collect still runs (user profiles and already-dead
+// paths may hold the space), so this is a note, not a stop.
 pub fn cleanNothing(machine: []const u8, total: u32) void {
     p("{s}cleaning  {s}\n\n", .{ hdr(), machine });
-    p("   only {d} generation{s} — nothing to remove.\n", .{ total, if (total == 1) "" else "s" });
+    p("   only {d} system generation{s} — nothing old to prune.\n", .{ total, if (total == 1) "" else "s" });
+}
+
+pub fn storeCleanStart(machine: []const u8, keep: u32) void {
+    p("{s}cleaning  {s}  keeping {d} generation{s}\n", .{ hdr(), machine, keep, if (keep == 1) "" else "s" });
 }
 
 pub fn cleanDoneFreed(freed_bytes: u64) void {
@@ -962,8 +967,9 @@ pub fn cleanDone() void {
 
 // --- Sync ---
 
-pub fn syncStart(machine: []const u8) void {
-    p("{s}syncing submodules  {s}\n", .{ hdr(), machine });
+pub fn syncStart(machine: []const u8, config_path: []const u8) void {
+    p("{s}syncing config tree  {s}\n", .{ hdr(), machine });
+    p("   {s}{s}{s}\n", .{ c(DIM), config_path, c(RESET) });
 }
 
 pub fn syncDone() void {
@@ -1389,7 +1395,7 @@ pub fn help() void {
         .{ "profile", "profile package management (info/install/remove/upgrade)" },
         .{ "service", "manage services" },
         .{ "store", "nix store tools (weight/path/clean/optimise/verify/repair/fetch/hash)" },
-        .{ "sync", "commit and push config submodules" },
+        .{ "sync", "commit and push the config tree, submodules included" },
     };
     for (cmds) |cmd| {
         p("   {s:<18}  {s}{s}{s}\n", .{ cmd[0], c(DIM), cmd[1], c(RESET) });
@@ -1779,10 +1785,6 @@ pub fn repairStart() void {
 
 pub fn repairDone() void {
     p("{s}store repaired\n", .{hdr()});
-}
-
-pub fn storeGcDone(freed: []const u8) void {
-    p("{s}freed {s}\n", .{ hdr(), freed });
 }
 
 pub fn storePath(path: []const u8) void {
