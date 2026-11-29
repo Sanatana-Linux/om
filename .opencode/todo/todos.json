@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "items": [
+    {
+      "id": "mwmn3gg1-1ewls",
+      "text": "the pkg search results, if one scrolls up go off frame and the console glitches out, instead the scroll wheel and the page up and page down buttons should just scroll the listed packages",
+      "createdAt": "2026-11-18T21:34:53.185Z"
+    },
+    {
+      "id": "mwmn6i3m-t1n1r",
+      "text": "the pkg search -> try package prompt drops the user into a bash shell (?) and not into the user's normal shell, which it should and just echo the name of the package that has been enabled as the first command in the interactive shell environment instead of a bash shell minus the user's environmental configuration and aliases that has the package name embedded in the prompt.",
+      "createdAt": "2026-11-18T21:37:15.298Z"
+    }
+  ]
+}
