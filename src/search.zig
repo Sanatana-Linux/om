@@ -90,6 +90,18 @@ fn clamp(s: []const u8, width: usize) []const u8 {
 // before every line (the 3-space list/detail gutter). At most `max_lines` lines
 // are emitted — extra content is dropped and the caller pads with blanks — and
 // the number of lines actually emitted is returned.
+//
+// Each row is cleared to end-of-line before its text. The widget redraws over
+// the previous frame in place: without the clear, a selection whose description
+// is shorter than the last one leaves the old line's tail visible to the right
+// of the new text, so stale descriptions appear to survive navigation.
+fn printWrappedLine(indent: []const u8, text: []const u8, width: usize) void {
+    // Assumes the cursor is at column 0, which every caller guarantees by
+    // ending the preceding row with '\n'.
+    output.raw(output.C_CLEAR_EOL);
+    output.p("{s}{s}{s}\n", .{ indent, clamp(text, width), output.C_RESET });
+}
+
 fn printWrapped(indent: []const u8, s: []const u8, width: usize, max_lines: usize) usize {
     var line_start: usize = 0; // byte index of the current line's first char
     var last_space: ?usize = null; // index of the most recent wrap-capable space
@@ -101,7 +113,7 @@ fn printWrapped(indent: []const u8, s: []const u8, width: usize, max_lines: usiz
         if (c == '\n') {
             lines_out += 1;
             if (lines_out >= max_lines) return lines_out;
-            output.p("{s}{s}{s}\n", .{ indent, clamp(s[line_start..i], width), output.C_RESET });
+            printWrappedLine(indent, s[line_start..i], width);
             i += 1;
             line_start = i;
             last_space = null;
@@ -115,7 +127,7 @@ fn printWrapped(indent: []const u8, s: []const u8, width: usize, max_lines: usiz
             const end = wrap_at orelse line_start + width;
             lines_out += 1;
             if (lines_out >= max_lines) return lines_out;
-            output.p("{s}{s}{s}\n", .{ indent, clamp(s[line_start..end], width), output.C_RESET });
+            printWrappedLine(indent, s[line_start..end], width);
             line_start = if (wrap_at) |ls| ls + 1 else end;
             last_space = null;
             col = i + 1 - line_start;
@@ -125,7 +137,7 @@ fn printWrapped(indent: []const u8, s: []const u8, width: usize, max_lines: usiz
     if (line_start < s.len) {
         lines_out += 1;
         if (lines_out > max_lines) return max_lines;
-        output.p("{s}{s}{s}\n", .{ indent, clamp(s[line_start..s.len], width), output.C_RESET });
+        printWrappedLine(indent, s[line_start..s.len], width);
     }
     return lines_out;
 }
@@ -137,6 +149,26 @@ fn emitBlanks(n: usize) void {
     while (i < n) : (i += 1) {
         output.raw(output.C_CLEAR_EOL ++ "\n");
     }
+}
+
+// File-scope so the writer that output.init leaves installed stays valid for
+// the remainder of the test binary.
+var wrap_test_buf: [1024]u8 = undefined;
+var wrap_test_env: std.process.Environ.Map = .init(std.testing.allocator);
+
+test "wrapped rows clear to end of line so shorter text replaces longer" {
+    var w = std.Io.Writer.fixed(&wrap_test_buf);
+    output.init(&w, std.testing.io, &wrap_test_env, false);
+
+    const lines = printWrapped("   ", "one two three four five six seven eight", 12, 8);
+    const written = w.buffered();
+
+    // One clear per emitted row, at the start of each row. Without it a shorter
+    // description leaves the previous frame's tail visible to its right.
+    try std.testing.expect(lines > 0);
+    try std.testing.expectEqual(lines, std.mem.count(u8, written, output.C_CLEAR_EOL));
+    try std.testing.expect(std.mem.startsWith(u8, written, output.C_CLEAR_EOL));
+    try std.testing.expectEqual(lines, std.mem.count(u8, written, "\n"));
 }
 
 // Claim WIDGET_LINES rows at the bottom of the terminal: print that many
